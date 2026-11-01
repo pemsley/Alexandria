@@ -171,6 +171,66 @@ def current_affiliation(rows):
     return None
 
 
+# A collaborator's shared papers are marked row-by-row, not by
+# highlighting their name in the author line: that line is truncated
+# to a character budget and ends "et al.", so on a thirty-author
+# paper the collaborator is often not shown at all. The mark has to
+# live on something always visible, which is the row itself.
+#
+# Accent rather than the find bar's yellow, because these are two
+# different questions being asked of the same list at the same time
+# and the answers must stay told apart. alpha() keeps it legible in
+# both themes without naming a colour.
+_COLLAB_CSS_CLASS = "alexandria-collab-match"
+_collab_css_installed = False
+
+
+def _install_collab_css():
+    """Install the collaborator-mark style once per display."""
+    global _collab_css_installed
+    if _collab_css_installed:
+        return
+    display = Gdk.Display.get_default()
+    if display is None:
+        return
+    provider = Gtk.CssProvider()
+    provider.load_from_string(
+        "frame.{0} {{"
+        " border-left: 3px solid @accent_bg_color;"
+        " background: alpha(@accent_bg_color, 0.10);"
+        " }}".format(_COLLAB_CSS_CLASS))
+    Gtk.StyleContext.add_provider_for_display(
+        display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    _collab_css_installed = True
+
+
+def shared_work_count(works, openalex_id):
+    """How many of `works` `openalex_id` is also an author of.
+
+    Matched on the OpenAlex author ID, never on the printed name:
+    the same person arrives as "P. Emsley" on one paper and "Paul
+    Emsley" on the next, and the ID is already in every work record
+    (`authorships[*].openalex_id`), so there is nothing to gain by
+    guessing. GTK-free so it can be tested on its own."""
+    if not openalex_id:
+        return 0
+    n = 0
+    for w in works or []:
+        if work_has_author(w, openalex_id):
+            n += 1
+    return n
+
+
+def work_has_author(work, openalex_id):
+    """Whether `openalex_id` appears in this work's authorships."""
+    if not openalex_id or not work:
+        return False
+    for a in (work.get("authorships") or []):
+        if a.get("openalex_id") == openalex_id:
+            return True
+    return False
+
+
 def _people_flowbox():
     """The wrapping grid of name buttons used by both people
     sections."""
@@ -705,14 +765,23 @@ class AuthorPage(Gtk.Box):
 
         self.append(Gtk.Separator())
 
+        # --- Works toolbar: sort, re-fetch, find ----------------------
+        # One horizontal row for all three. Vertical space in this
+        # dialog is the scarce thing — everything above is header and
+        # everything below is the works list, which is what the space
+        # is for.
+        tool_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        tool_row.set_halign(Gtk.Align.START)
+
         # --- Sort toggle: most-recent vs most-cited -------------------
         self._works_sort = "recent"
         self._coauths = None
-        sort_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        sort_row.set_halign(Gtk.Align.START)
+        sort_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         self._sort_recent_btn = Gtk.ToggleButton(label="Most recent")
         self._sort_cited_btn = Gtk.ToggleButton(label="Most cited")
-        # Linked group so they look like a segmented control.
+        # Linked group so they look like a segmented control. The
+        # class goes on the box that holds only the two toggles, so
+        # the buttons beside them keep their own outlines.
         sort_row.add_css_class("linked")
         self._sort_recent_btn.set_active(True)
         # Group the toggles so exactly one is active at a time.
@@ -721,6 +790,7 @@ class AuthorPage(Gtk.Box):
         self._sort_cited_btn.connect("toggled", self._on_sort_toggled, "cited")
         sort_row.append(self._sort_recent_btn)
         sort_row.append(self._sort_cited_btn)
+        tool_row.append(sort_row)
 
         # Refresh button — drops both sort caches for this author
         # and re-fetches. Sits to the right of the segmented sort
@@ -733,9 +803,7 @@ class AuthorPage(Gtk.Box):
         refresh_btn.add_css_class("flat")
         refresh_btn.set_margin_start(8)
         refresh_btn.connect("clicked", self._on_refresh_works)
-        sort_row.append(refresh_btn)
-
-        self.append(sort_row)
+        tool_row.append(refresh_btn)
 
         # --- Find in these works --------------------------------------
         # Highlights, never filters. The list's order is the
@@ -743,17 +811,20 @@ class AuthorPage(Gtk.Box):
         # the rows that do not match would answer "which" at the cost
         # of "where in the career", which is usually the question. See
         # find_text.
-        find_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         self._find_entry = Gtk.SearchEntry()
         self._find_entry.set_placeholder_text("Find in these works")
         self._find_entry.set_width_chars(22)
+        # A wider gap than the one before the re-fetch icon: that icon
+        # acts on the sort control's results, the find bar is its own
+        # thing.
+        self._find_entry.set_margin_start(16)
         self._find_entry.connect("search-changed", self._on_find_changed)
         # Enter walks the matches, like a browser's find bar.
         self._find_entry.connect("activate", lambda _e: self._step_find(1))
-        find_row.append(self._find_entry)
+        tool_row.append(self._find_entry)
         self._find_count = Gtk.Label(xalign=0.0)
         self._find_count.add_css_class("dim-label")
-        find_row.append(self._find_count)
+        tool_row.append(self._find_count)
         self._find_prev_btn = Gtk.Button.new_from_icon_name("go-up-symbolic")
         self._find_prev_btn.add_css_class("flat")
         self._find_prev_btn.set_tooltip_text("Previous match")
@@ -764,13 +835,43 @@ class AuthorPage(Gtk.Box):
         self._find_next_btn.connect("clicked", lambda _b: self._step_find(1))
         for b in (self._find_prev_btn, self._find_next_btn):
             b.set_visible(False)
-            find_row.append(b)
-        self.append(find_row)
+            tool_row.append(b)
+
+        self.append(tool_row)
         # One entry per row on screen: the widgets to re-mark, and the
         # plain text to match against.
         self._find_rows = []
         self._find_matches = []
         self._find_at = -1
+
+        # --- Collaborator mark ----------------------------------------
+        # Clicking a name under "Frequent collaborators" marks the
+        # papers the two share. Marks, like the find bar, and for the
+        # same reason: the order is the information. "Which papers did
+        # these two write together" is usually really "when did they
+        # work together, and are those the well-cited ones" — and
+        # filtering to six rows answers the first while destroying the
+        # second.
+        #
+        # Hidden until a collaborator is picked; it has nothing to say
+        # before then.
+        _install_collab_css()
+        self._collab_mark = None
+        collab_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                             spacing=6)
+        self._collab_label = Gtk.Label(xalign=0.0)
+        self._collab_label.add_css_class("dim-label")
+        collab_row.append(self._collab_label)
+        self._collab_clear_btn = Gtk.Button.new_from_icon_name(
+            "edit-clear-symbolic")
+        self._collab_clear_btn.add_css_class("flat")
+        self._collab_clear_btn.set_tooltip_text("Stop marking")
+        self._collab_clear_btn.connect(
+            "clicked", lambda _b: self.clear_collab_mark())
+        collab_row.append(self._collab_clear_btn)
+        collab_row.set_visible(False)
+        self._collab_row = collab_row
+        self.append(collab_row)
 
         # --- Status + results list ------------------------------------
         # The status line and, beside it, a small bar that pulses
@@ -1373,8 +1474,12 @@ class AuthorPage(Gtk.Box):
         while (child := self.coauth_box.get_first_child()) is not None:
             self.coauth_box.remove(child)
         me = self.authorship.get("name") or "this author"
+        self._collab_chips = {}
         for c in self._coauths:
-            btn = Gtk.Button()
+            # A toggle, because the primary action is a state you turn
+            # on and off, and the pressed look is how you see which
+            # collaborator the marks below belong to.
+            btn = Gtk.ToggleButton()
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
                           spacing=6)
             lbl = Gtk.Label()
@@ -1412,11 +1517,145 @@ class AuthorPage(Gtk.Box):
             btn.set_child(row)
             btn.add_css_class("flat")
             btn.set_tooltip_text(
-                "Open papers by {}".format(c["name"]))
+                "Mark the papers {} and {} share.\n"
+                "Right-click (or press and hold) to open their "
+                "page instead.".format(me, c["name"]))
             btn.connect(
-                "clicked",
-                lambda _b, c=c: self._open_coauthor(c))
+                "toggled",
+                lambda b, c=c: self._on_collab_chip_toggled(b, c))
+            # Navigation keeps the gesture the app already uses for a
+            # second action on a thing — it did not warrant promoting
+            # to a menu item of its own, and a two-item menu would
+            # have charged both actions an extra click.
+            gestures.add_context_menu(
+                btn,
+                lambda g, x, y, c=c: self._show_collab_menu(g, x, y, c))
+            if (self._collab_mark
+                    and self._collab_mark.get("openalex_id")
+                    == c.get("openalex_id")):
+                # Chips are rebuilt on every sort change; a mark that
+                # is still live has to come back pressed.
+                self._collab_setting_chip = True
+                btn.set_active(True)
+                self._collab_setting_chip = False
+            if c.get("openalex_id"):
+                self._collab_chips[c["openalex_id"]] = btn
             self.coauth_box.append(btn)
+
+    # --- Collaborator mark ---------------------------------------------
+
+    def _on_collab_chip_toggled(self, btn, c):
+        """A collaborator chip was pressed or released."""
+        if getattr(self, "_collab_setting_chip", False):
+            # We are the ones moving the chip, not the user.
+            return
+        if not btn.get_active():
+            if (self._collab_mark
+                    and self._collab_mark.get("openalex_id")
+                    == c.get("openalex_id")):
+                self.clear_collab_mark()
+            return
+        self.set_collab_mark(c)
+
+    def set_collab_mark(self, c):
+        """Mark every listed paper this collaborator shares with the
+        author whose page this is, and say how many there are."""
+        self._collab_mark = {"openalex_id": c.get("openalex_id"),
+                             "name": c.get("name"),
+                             "count": c.get("count")}
+        # One at a time: two marks in the same channel could not be
+        # told apart, and the bar below could only name one of them.
+        self._release_other_chips(c.get("openalex_id"))
+        n = self._apply_collab_mark()
+        self._update_collab_summary(n)
+        self._collab_row.set_visible(True)
+        self._scroll_to_first_collab()
+
+    def clear_collab_mark(self):
+        self._collab_mark = None
+        self._apply_collab_mark()
+        self._collab_row.set_visible(False)
+        self._release_other_chips(None)
+
+    def _release_other_chips(self, keep_id):
+        for oa_id, btn in getattr(self, "_collab_chips", {}).items():
+            if oa_id == keep_id:
+                continue
+            if btn.get_active():
+                self._collab_setting_chip = True
+                btn.set_active(False)
+                self._collab_setting_chip = False
+
+    def _apply_collab_mark(self):
+        """Put the mark on the rows that match and take it off the
+        rest. Returns how many rows carry it."""
+        oa_id = (self._collab_mark or {}).get("openalex_id")
+        n = 0
+        for rec in self._find_rows:
+            row = rec["row"]
+            work = getattr(row, "_work", None)
+            if oa_id and work_has_author(work, oa_id):
+                row.add_css_class(_COLLAB_CSS_CLASS)
+                n += 1
+            else:
+                row.remove_css_class(_COLLAB_CSS_CLASS)
+        return n
+
+    def _update_collab_summary(self, n_marked):
+        """Say what was marked, out of what.
+
+        "of N shown" rather than a bare count, because the chip's own
+        number is the whole career while this list is only the works
+        fetched — click a chip reading 23 against a 50-work list and
+        9 rows may light up. Both numbers are right; without the
+        "shown" the pair reads as a bug."""
+        mark = self._collab_mark or {}
+        name = mark.get("name") or "this collaborator"
+        total = len(self._find_rows)
+        career = mark.get("count")
+        text = "{} of {} shown {} with {}".format(
+            n_marked, total,
+            "is" if n_marked == 1 else "are", name)
+        if career and career > n_marked:
+            text += " ({} in all, beyond this list)".format(career)
+        self._collab_label.set_markup(
+            "<small>{}</small>".format(GLib.markup_escape_text(text)))
+
+    def _scroll_to_first_collab(self):
+        oa_id = (self._collab_mark or {}).get("openalex_id")
+        if not oa_id:
+            return
+        for rec in self._find_rows:
+            if work_has_author(getattr(rec["row"], "_work", None), oa_id):
+                self._scroll_row_into_view(rec["row"])
+                return
+
+    def _show_collab_menu(self, gesture, x, y, c):
+        """The chip's second action. Navigation used to be what a
+        plain click did; it is still one gesture away."""
+        anchor = gesture.get_widget()
+        pop = Gtk.Popover()
+        pop.set_parent(anchor)
+        pop.set_has_arrow(True)
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        pop.set_pointing_to(rect)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        outer.set_margin_start(8)
+        outer.set_margin_end(8)
+        outer.set_margin_top(6)
+        outer.set_margin_bottom(6)
+        go = Gtk.Button(label="Go to this author")
+        go.add_css_class("flat")
+
+        def _go(_b):
+            pop.popdown()
+            self._open_coauthor(c)
+        go.connect("clicked", _go)
+        outer.append(go)
+        pop.set_child(outer)
+        pop.popup()
 
     # --- Who cites this author ----------------------------------------
 
@@ -2230,6 +2469,12 @@ class AuthorPage(Gtk.Box):
         if query:
             self._mark_row(self._find_rows[-1], query)
             self._update_find_summary()
+        # Same for a live collaborator mark: rows arrive from a sort
+        # change or a refetch with a chip still pressed, and a row
+        # that quietly came back unmarked would be a wrong answer
+        # rather than a missing one.
+        if self._collab_mark:
+            self._update_collab_summary(self._apply_collab_mark())
         return frame
 
     # --- Find in these works -------------------------------------------

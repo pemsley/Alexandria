@@ -8,8 +8,9 @@
 # Override PREFIX for system-wide install (needs root):
 #   sudo make install PREFIX=/usr/local
 #
-# Override VERSION when tagging a release:
-#   make tar VERSION=0.2.0
+# VERSION comes from pyproject.toml; override only to package
+# something other than what the tree says:
+#   make tar VERSION=0.2.0 REF=v0.2.0
 #
 # Note on the two icon paths:
 #   * data/$(ICON)               — canonical, installed by
@@ -26,7 +27,14 @@
 # `make sync-icon` (or it's done automatically by `make install`).
 
 PREFIX  ?= $(HOME)/.local
-VERSION ?= 0.1.0
+
+# Read from pyproject.toml rather than written out here, because a
+# second copy of a version number is a copy that goes stale: this
+# said 0.1.0 while the project shipped 0.8.1, so `make tar` with no
+# argument produced an `alexandria-0.1.0.tar.gz` holding 0.8.1 code.
+# RELEASING.md already lists four files that have to agree; this is
+# not a fifth.
+VERSION ?= $(shell sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
 
 DESKTOP_DIR := $(PREFIX)/share/applications
 ICON_BASE   := $(PREFIX)/share/icons/hicolor
@@ -86,10 +94,16 @@ dev:
 REF ?= HEAD
 
 tar:
+	@test -n "$(VERSION)" || \
+	    { echo "VERSION is empty - could not read it from pyproject.toml"; \
+	      exit 1; }
 	git archive --format=tar.gz \
 	    --prefix=alexandria-$(VERSION)/ \
 	    -o alexandria-$(VERSION).tar.gz \
 	    $(REF)
+	@echo "wrote alexandria-$(VERSION).tar.gz from $(REF)"
+	@git diff --quiet HEAD -- || echo \
+	    "  NOTE: the tree has uncommitted changes; a tarball is made from $(REF), not from the working tree"
 
 # --- macOS .app bundle -------------------------------------------
 # `make app` builds dist/Alexandria.app so the Dock shows the proper

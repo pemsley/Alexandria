@@ -790,21 +790,7 @@ def fetch_works_by_author(orcid=None, openalex_id=None, since=None,
     results = []
     for w in (data.get("results") or []):
         # Author list (display names + structured authorships).
-        authorships, author_names = [], []
-        for a in (w.get("authorships") or []):
-            auth = a.get("author") or {}
-            insts = a.get("institutions") or []
-            ash = {
-                "name": auth.get("display_name"),
-                "position": a.get("author_position"),
-                "orcid": _strip_orcid(auth.get("orcid")),
-                "openalex_id": _strip_openalex_id(auth.get("id")),
-                "institution": (insts[0].get("display_name") if insts else None),
-                "is_corresponding": bool(a.get("is_corresponding")),
-            }
-            authorships.append(ash)
-            if ash["name"]:
-                author_names.append(ash["name"])
+        authorships, author_names = _openalex_authorships(w)
         primary = w.get("primary_location") or {}
         source = primary.get("source") or {}
         oa = w.get("open_access") or {}
@@ -2104,6 +2090,38 @@ PREPRINT_DOI_PREFIXES = (
     "10.20944/",      # Preprints.org
     "10.36227/",      # TechRxiv
 )
+
+
+def _openalex_authorships(work):
+    """The structured author list for one OpenAlex work record, and
+    the flat display names beside it.
+
+    Two shapes because two callers want different things: a card
+    prints names, while the Authors window and the author popover
+    need a *person* — and a person is an `openalex_id`, never a
+    name. "P. Emsley" and "Paul Emsley" are one person and two
+    people can print the same name, so name matching is wrong in
+    both directions.
+
+    The identifiers cost nothing: they arrive inside the
+    `authorships` block of a response we already asked for, so
+    keeping them is a matter of not discarding them."""
+    authorships, names = [], []
+    for a in (work.get("authorships") or []):
+        auth = a.get("author") or {}
+        insts = a.get("institutions") or []
+        ash = {
+            "name": auth.get("display_name"),
+            "position": a.get("author_position"),
+            "orcid": _strip_orcid(auth.get("orcid")),
+            "openalex_id": _strip_openalex_id(auth.get("id")),
+            "institution": (insts[0].get("display_name") if insts else None),
+            "is_corresponding": bool(a.get("is_corresponding")),
+        }
+        authorships.append(ash)
+        if ash["name"]:
+            names.append(ash["name"])
+    return authorships, names
 
 
 def _author_first_last(authorships):
@@ -3783,11 +3801,10 @@ def search_works(query, limit=25, sort="relevance", year_min=None,
         src = primary.get("source") or {}
         best_oa = w.get("best_oa_location") or {}
         open_access = w.get("open_access") or {}
-        authors = []
-        for a in (w.get("authorships") or []):
-            n = (a.get("author") or {}).get("display_name") or ""
-            if n:
-                authors.append(n)
+        # Structured authorships, not just names: a search result is
+        # often a way of finding a *person*, and the Authors window
+        # needs an identifier to open on. See `_openalex_authorships`.
+        authorships, authors = _openalex_authorships(w)
         out.append({
             "openalex_id": _strip_openalex_id(w.get("id")) or w.get("id"),
             "doi": _normalize_doi(w.get("doi")),
@@ -3798,11 +3815,88 @@ def search_works(query, limit=25, sort="relevance", year_min=None,
             "first_author": first,
             "last_author": last,
             "authors": authors,
+            "authorships": authorships,
             "citations": w.get("cited_by_count") or 0,
             "is_oa": bool(open_access.get("is_oa")),
             "oa_url": best_oa.get("pdf_url") or best_oa.get("landing_page_url"),
         })
     return out
+
+
+# How many people the "in these results" ranking keeps, and how many
+# results a person has to appear on to be in it at all.
+#
+# Appearing once is not evidence: measured 2026-10-20 over three
+# 25-result topic searches, a search turns up 90-107 distinct authors
+# of whom only 7-24 appear on two results or more. The threshold is
+# what turns an unreadable list into the answer; the cap is what
+# keeps a broad topic from spending the whole strip.
+PEOPLE_MIN_RESULTS = 2
+TOP_PEOPLE_IN_RESULTS = 12
+
+# Works with more authors than this are left out of the ranking. A
+# name on a 200-author collaboration paper is not evidence that the
+# person works on the search topic in the sense being asked, and two
+# such papers from the same consortium would otherwise put a hundred
+# names on the strip at once. Measured, not supposed: the 25 most
+# cited hits for "protein structure prediction deep learning" include
+# five works whose authorship list is exactly **100** long — which is
+# where OpenAlex truncates, so 100 means "100 or more" — and with no
+# cap those five alone supply every recurring name. They are the CASP
+# assessment papers, which is precisely the answer nobody wants.
+#
+# Relevance-sorted results ran 1-19 authors per paper (median 3-4),
+# so the cap does not bite on ordinary results.
+PEOPLE_MAX_AUTHORS_PER_WORK = 25
+
+
+def top_people_in_works(rows, min_results=None, limit=None):
+    """Who recurs across a set of search results.
+
+    Answers "who works on this?", which is a different question from
+    the one each row answers, and the reason it is worth asking
+    separately is that reading it off the rows means reading all of
+    them. Ranked by the number of *results* a person appears on —
+    not authorships, so being listed twice on one paper counts once.
+
+    Takes the rows `search_works` returns and reads their
+    `authorships`, so it needs no request of its own. Returns
+    `[{"name", "openalex_id", "orcid", "count"}]`, longest-standing
+    first, or `[]` when nobody recurs — which is the honest answer
+    for a search that found twenty unrelated papers."""
+    if min_results is None:
+        min_results = PEOPLE_MIN_RESULTS
+    if limit is None:
+        limit = TOP_PEOPLE_IN_RESULTS
+    people = {}
+    for r in (rows or []):
+        ashes = r.get("authorships") or []
+        if len(ashes) > PEOPLE_MAX_AUTHORS_PER_WORK:
+            continue
+        # Per work, not per authorship: one paper is one vote.
+        seen = set()
+        for a in ashes:
+            oid = a.get("openalex_id")
+            if not oid or oid in seen:
+                continue
+            seen.add(oid)
+            rec = people.get(oid)
+            if rec is None:
+                rec = people[oid] = {
+                    "name": a.get("name"),
+                    "openalex_id": oid,
+                    "orcid": a.get("orcid"),
+                    "count": 0,
+                }
+            rec["count"] += 1
+            # A later record may carry an ORCID the first one lacked.
+            if not rec["orcid"] and a.get("orcid"):
+                rec["orcid"] = a["orcid"]
+    out = [p for p in people.values() if p["count"] >= min_results]
+    # Name as the tie-break, so the order does not shuffle between
+    # two searches that found the same people.
+    out.sort(key=lambda p: (-p["count"], (p["name"] or "").casefold()))
+    return out[:limit]
 
 
 # ---- who cites this author most often -------------------------------

@@ -306,6 +306,92 @@ class DiscoverWindow(Adw.Window):
         author_works.open_window(self.parent_window, self.conn, authorship)
 
     # =========================================================
+    # People in these results
+    # =========================================================
+
+    def _people_strip(self):
+        """A row of names above a result list: who recurs across the
+        whole set of hits.
+
+        "By topic" and "By title" are often a way of finding a
+        *person* rather than a paper, and that question is answered by
+        the results taken together, not by any one of them — reading
+        it off the rows means reading all twenty-five. So it is worth
+        asking separately, and it costs no request: the authorships
+        come back with the search. See `metrics.top_people_in_works`.
+
+        Returns `(box, header_label, chip_flowbox)`; the box starts
+        hidden, because before a search it has nothing to say."""
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        header = Gtk.Label(xalign=0.0)
+        chips = Gtk.FlowBox()
+        chips.set_selection_mode(Gtk.SelectionMode.NONE)
+        chips.set_max_children_per_line(6)
+        chips.set_row_spacing(2)
+        chips.set_column_spacing(4)
+        box.append(header)
+        box.append(chips)
+        box.set_visible(False)
+        return box, header, chips
+
+    def _render_people(self, strip, header, chips, rows, sort):
+        """Fill a `_people_strip` from a set of search results.
+
+        When nobody recurs there is nothing to rank, and that is a
+        real outcome — a search can turn up twenty papers by twenty
+        groups. Measured 2026-10-20, though, it is also what **sorting
+        by citations reliably produces**: under `sort="cited"` the top
+        25 for "protein structure prediction deep learning" and for
+        "single molecule FRET kinetics" had *no* author on two
+        results, where the same queries by relevance gave 8 and 7.
+        Landmark papers are landmarks from different groups; it is the
+        relevance ranking that clusters on the people currently
+        working on the phrase.
+
+        Since "Most cited" is this tab's default, silence there would
+        read as a feature that does not work. So say it, and say what
+        to do about it — but only when there is something to do:
+        under relevance the advice would be noise."""
+        self._clear_box(chips)
+        people = metrics.top_people_in_works(rows)
+        if not people:
+            if rows and sort != "relevance":
+                header.set_markup(
+                    "<small><span alpha='70%'>No author appears on more "
+                    "than one of these {} — try sorting by Relevance to "
+                    "see who works on this.</span></small>".format(
+                        len(rows)))
+                strip.set_visible(True)
+            else:
+                strip.set_visible(False)
+            return
+        header.set_markup(
+            "<small><span alpha='70%'>People in these results — "
+            "on {} or more of {}</span></small>".format(
+                metrics.PEOPLE_MIN_RESULTS, len(rows)))
+        for p in people:
+            btn = Gtk.Button()
+            lbl = Gtk.Label()
+            lbl.set_markup("<small>{}  ({})</small>".format(
+                GLib.markup_escape_text(p["name"] or "(unnamed)"),
+                p["count"]))
+            btn.set_child(lbl)
+            btn.add_css_class("flat")
+            btn.set_tooltip_text(
+                "Open the author page for {} — on {} of these {} "
+                "results".format(p["name"] or "this author", p["count"],
+                                 len(rows)))
+            btn.connect(
+                "clicked",
+                lambda _b, pp=p: self._open_author_works({
+                    "display_name": pp["name"],
+                    "orcid": pp.get("orcid"),
+                    "openalex_id": pp.get("openalex_id"),
+                }))
+            chips.append(btn)
+        strip.set_visible(True)
+
+    # =========================================================
     # By topic
     # =========================================================
 
@@ -352,6 +438,10 @@ class DiscoverWindow(Adw.Window):
         self._t_status = Gtk.Label(xalign=0.0)
         box.append(self._t_status)
 
+        (self._t_people, self._t_people_header,
+         self._t_people_chips) = self._people_strip()
+        box.append(self._t_people)
+
         scrolled = Gtk.ScrolledWindow()
         scrolled.set_vexpand(True)
         scrolled.set_hexpand(True)
@@ -374,12 +464,12 @@ class DiscoverWindow(Adw.Window):
             except ValueError:
                 self._t_status.set_text("Year must be a number.")
                 return
-        sort_idx = self._t_sort.get_selected()
-        sort = ("relevance", "cited", "recent")[max(0, min(sort_idx, 2))]
+        sort = _sort_of(self._t_sort)
 
         self._t_status.set_text("Searching OpenAlex…")
         self._t_search_btn.set_sensitive(False)
         self._clear_box(self._t_results_box)
+        self._t_people.set_visible(False)
 
         def _do():
             try:
@@ -407,6 +497,9 @@ class DiscoverWindow(Adw.Window):
         self._t_status.set_markup(
             "<small>{} result{}</small>".format(
                 len(rows), "" if len(rows) == 1 else "s"))
+        self._render_people(self._t_people, self._t_people_header,
+                            self._t_people_chips, rows,
+                            _sort_of(self._t_sort))
         existing = self.parent_window._existing_dois_set()
         for r in rows:
             self._t_results_box.append(self._build_work_row(r, existing))
@@ -468,6 +561,10 @@ class DiscoverWindow(Adw.Window):
         self._ti_status = Gtk.Label(xalign=0.0)
         box.append(self._ti_status)
 
+        (self._ti_people, self._ti_people_header,
+         self._ti_people_chips) = self._people_strip()
+        box.append(self._ti_people)
+
         scrolled = Gtk.ScrolledWindow()
         scrolled.set_vexpand(True)
         scrolled.set_hexpand(True)
@@ -491,12 +588,12 @@ class DiscoverWindow(Adw.Window):
             except ValueError:
                 self._ti_status.set_text("Year must be a number.")
                 return
-        sort_idx = self._ti_sort.get_selected()
-        sort = ("relevance", "cited", "recent")[max(0, min(sort_idx, 2))]
+        sort = _sort_of(self._ti_sort)
 
         self._ti_status.set_text("Searching OpenAlex…")
         self._ti_search_btn.set_sensitive(False)
         self._clear_box(self._ti_results_box)
+        self._ti_people.set_visible(False)
 
         def _do():
             try:
@@ -534,6 +631,9 @@ class DiscoverWindow(Adw.Window):
         self._ti_status.set_markup(
             "<small>{} result{}</small>".format(
                 len(rows), "" if len(rows) == 1 else "s"))
+        self._render_people(self._ti_people, self._ti_people_header,
+                            self._ti_people_chips, rows,
+                            _sort_of(self._ti_sort))
         existing = self.parent_window._existing_dois_set()
         for r in rows:
             self._ti_results_box.append(self._build_work_row(r, existing))
@@ -982,6 +1082,17 @@ class DiscoverWindow(Adw.Window):
             nxt = child.get_next_sibling()
             box.remove(child)
             child = nxt
+
+
+_SORTS = ("relevance", "cited", "recent")
+
+
+def _sort_of(dropdown):
+    """Which sort a "Relevance / Most cited / Most recent" dropdown
+    is on. Two tabs have one of these and both the search and the
+    people strip need to know, so the index-to-key mapping lives
+    here rather than being written out at each of the four sites."""
+    return _SORTS[max(0, min(dropdown.get_selected(), len(_SORTS) - 1))]
 
 
 def _fill(entry, text):

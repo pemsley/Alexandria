@@ -176,6 +176,39 @@ def _title_color(ref_widget):
     return "#c6e8ef" if _is_dark_theme(ref_widget) else "#2c4750"
 
 
+# An author line that is also a button. A `Gtk.Button` brings the
+# things a label cannot have — keyboard focus, activation by Space,
+# a button role for a screen reader — but the theme's padding costs
+# 22px, measured: 12px for the bare label against 34px for a flat
+# button around it. Paid 25 times down a Discover result list, or on
+# every row of the Related-works popover, that is half a screen of
+# nothing. The rule buys the button back at the label's own height.
+_INLINE_LINK_CLASS = "alexandria-inline-link"
+_inline_link_css_installed = False
+
+
+def _install_inline_link_css():
+    """Install the inline-author-link style once per display."""
+    global _inline_link_css_installed
+    if _inline_link_css_installed:
+        return
+    display = Gdk.Display.get_default()
+    if display is None:
+        return
+    provider = Gtk.CssProvider()
+    provider.load_from_string(
+        "button.{0} {{"
+        " padding: 0; min-height: 0; min-width: 0;"
+        " background: none; border: none; box-shadow: none;"
+        # Keep the focus ring inside the button's own box, so showing
+        # it cannot nudge the row's height.
+        " outline-offset: -1px;"
+        " }}".format(_INLINE_LINK_CLASS))
+    Gtk.StyleContext.add_provider_for_display(
+        display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    _inline_link_css_installed = True
+
+
 def make_keyword_chip(text):
     """A small auto-keyword (OpenAlex concept) shown beneath a card.
     Plain label with theme-aware dim styling — `alpha` follows the
@@ -5960,13 +5993,21 @@ class BrowserWindow(Adw.ApplicationWindow):
             safe_pango_markup(r.get("title") or "(untitled)")))
         info.append(title_lbl)
 
-        meta_bits = []
+        # The author part of the meta line is kept separate so it can
+        # be made the click target: a search result is often a way of
+        # finding a *person*, and without this the only route to an
+        # author's page runs through importing a paper nobody wanted.
+        # It stays inside the one meta line rather than taking a line
+        # of its own, because a line per row is a row fewer on screen
+        # both here and in the popovers this builds.
+        author_bit = None
         fa = r.get("first_author")
         la = r.get("last_author")
         if fa and la and fa != la:
-            meta_bits.append("{} → {}".format(fa, la))
+            author_bit = "{} → {}".format(fa, la)
         elif fa:
-            meta_bits.append(fa)
+            author_bit = fa
+        meta_bits = []
         if prefer_date and r.get("publication_date"):
             meta_bits.append(r["publication_date"])
         elif r.get("year"):
@@ -5975,15 +6016,53 @@ class BrowserWindow(Adw.ApplicationWindow):
             meta_bits.append(r["journal"])
         if show_citations and r.get("citations"):
             meta_bits.append("cited {}×".format(r["citations"]))
-        if meta_bits:
+        # Only authorships we could actually open a page for. A name
+        # with no identifier behind it would underline as a link and
+        # then refuse, which is worse than printing it plainly.
+        authorships = [a for a in (r.get("authorships") or [])
+                       if a.get("openalex_id") or a.get("orcid")]
+        if author_bit or meta_bits:
+            parts = []
+            if author_bit:
+                if authorships:
+                    parts.append(
+                        "<span underline='single'>{}</span>".format(
+                            GLib.markup_escape_text(author_bit)))
+                else:
+                    parts.append(GLib.markup_escape_text(author_bit))
+            parts.extend(GLib.markup_escape_text(b) for b in meta_bits)
+            text = "  ·  ".join(parts)
+            if authorships:
+                # "first → last" hides the middle of the list, so say
+                # how many are behind the caret rather than let the
+                # popover be a surprise.
+                text += GLib.markup_escape_text(
+                    "   ({} authors)  ▾".format(len(authorships))
+                    if len(authorships) > 2 else "  ▾")
             meta = Gtk.Label(xalign=0.0)
             meta.set_wrap(True)
             meta.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
             meta.set_max_width_chars(70)
             meta.set_markup(
-                "<small><span alpha='75%'>{}</span></small>".format(
-                    GLib.markup_escape_text("  ·  ".join(meta_bits))))
-            info.append(meta)
+                "<small><span alpha='75%'>{}</span></small>".format(text))
+            if authorships:
+                _install_inline_link_css()
+                auth_btn = Gtk.Button()
+                auth_btn.add_css_class("flat")
+                auth_btn.add_css_class(_INLINE_LINK_CLASS)
+                auth_btn.set_has_frame(False)
+                auth_btn.set_halign(Gtk.Align.START)
+                auth_btn.set_tooltip_text(
+                    "Full author list — each name opens that author's "
+                    "page")
+                auth_btn.set_child(meta)
+                auth_btn.connect(
+                    "clicked",
+                    lambda b, a=authorships:
+                        self._open_authors_popover_for(b, a))
+                info.append(auth_btn)
+            else:
+                info.append(meta)
         box.append(info)
 
         # Right side: in-library tag (when applicable), OA chip
@@ -6064,6 +6143,18 @@ class BrowserWindow(Adw.ApplicationWindow):
             if _surname(n) and _surname(n) not in known:
                 authorships.append({"name": n, "scraped": True})
 
+        self._open_authors_popover_for(anchor_widget, authorships)
+
+    def _open_authors_popover_for(self, anchor_widget, authorships):
+        """The same popover over a plain list of authorship dicts.
+
+        Split out from `_open_authors_popover`, which reads a library
+        row, because the rows in the Discover window and in the
+        Related-works and Cited-by popovers have authorships and no
+        database row behind them — and the right answer there is this
+        popover, not a different one: same gesture, same list, same
+        destination. Everything below was already generic over the
+        list; only the reading of `authorships_json` was not."""
         pop = Gtk.Popover()
         pop.set_parent(anchor_widget)
         pop.set_has_arrow(True)

@@ -227,13 +227,24 @@ def test_preprint_note_on_doi_elsewhere_is_the_intended_papers():
     assert r.verdict == "doi-elsewhere" and r.published_doi == "10.1/pub"
 
 
-def test_failed_search_for_the_intended_paper_is_unchecked():
+SEARCH_INCOMPLETE = "the search for the cited paper could not be completed"
+
+
+def test_failed_search_for_the_intended_paper_keeps_doi_elsewhere():
     e = dict(E_DOI, doi="10.1/other")
     r = check_entry(e, fake(records={"10.1/other": OTHER}, fail={"find"}))
-    assert r.verdict == "unchecked" and not is_problem(r)
+    assert r.verdict == "doi-elsewhere" and is_problem(r)
+    assert r.intended is None and r.record["doi"] == "10.1/other"
+    assert r.differences == ["surname Jones not printed"]
+    assert SEARCH_INCOMPLETE in r.reason
 
 
-def test_failed_record_of_the_intended_paper_is_unchecked():
+def test_completed_search_finding_nothing_says_nothing_about_it():
+    r = check_entry(dict(E_DOI, doi="10.1/other"), fake(records={"10.1/other": OTHER}))
+    assert SEARCH_INCOMPLETE not in r.reason
+
+
+def test_failed_record_of_the_intended_paper_keeps_doi_elsewhere():
     e = dict(E_DOI, doi="10.1/other")
     f = fake(records={"10.1/other": OTHER},
              finds={NUMBERED: (REC["doi"], "crossref-biblio")})
@@ -244,7 +255,9 @@ def test_failed_record_of_the_intended_paper_is_unchecked():
             raise metrics.LookupFailed("down")
         return first(doi)
     f.record = record
-    assert check_entry(e, f).verdict == "unchecked"
+    r = check_entry(e, f)
+    assert r.verdict == "doi-elsewhere" and r.intended is None
+    assert SEARCH_INCOMPLETE in r.reason
 
 
 def test_failed_search_behind_an_unregistered_doi_is_unchecked():
@@ -357,13 +370,17 @@ def test_non_article_with_a_doi_is_still_looked_up():
 @pytest.fixture
 def finders(monkeypatch):
     """Patch the three metrics finders; each returns what `answers` holds
-    for it and records its arguments."""
+    for it (raises it, when it is an exception) and records its
+    arguments."""
     answers, calls = {}, []
 
     def finder(name):
         def call(*args, **kw):
             calls.append((name, args, kw))
-            return answers.get(name)
+            answer = answers.get(name)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
         return call
 
     for name in ("find_doi_by_author_year", "find_doi_by_citation", "find_doi"):
@@ -408,6 +425,44 @@ def test_chain_arguments(finders):
         {"year": 2021, "author_names": ["Jumper", "Evans"], "journal": "Nature"})
 
 
+FINDERS = ("find_doi_by_author_year", "find_doi_by_citation", "find_doi")
+
+
+def test_chain_goes_past_a_failed_strategy(finders):
+    answers, calls = finders
+    answers["find_doi_by_author_year"] = metrics.LookupFailed("OpenAlex paused")
+    answers["find_doi_by_citation"] = "10.1/hit"
+    assert find_entry_doi(AUTHOR_YEAR, use_printed=False) == ("10.1/hit", "crossref-biblio")
+
+
+def test_chain_raises_when_every_strategy_fails(finders):
+    answers, calls = finders
+    for name in FINDERS:
+        answers[name] = metrics.LookupFailed("down")
+    with pytest.raises(metrics.LookupFailed):
+        find_entry_doi(AUTHOR_YEAR, use_printed=False)
+    assert [c[0] for c in calls] == list(FINDERS)
+
+
+def test_chain_raises_when_a_failure_leaves_nothing_found(finders):
+    answers, calls = finders
+    answers["find_doi_by_author_year"] = metrics.LookupFailed("OpenAlex paused")
+    with pytest.raises(metrics.LookupFailed):
+        find_entry_doi(AUTHOR_YEAR, use_printed=False)
+    assert [c[0] for c in calls] == list(FINDERS)
+
+
+def test_chain_without_failure_or_hit_finds_nothing(finders):
+    assert find_entry_doi(AUTHOR_YEAR, use_printed=False) == (None, None)
+
+
+def test_entry_whose_search_failed_part_way_is_unchecked_not_not_found(finders):
+    answers, calls = finders
+    answers["find_doi_by_author_year"] = metrics.LookupFailed("OpenAlex paused")
+    r = check_entry(dict(AUTHOR_YEAR, doi=None), Lookups.live())
+    assert r.verdict == "unchecked" and not is_problem(r)
+
+
 def test_chain_drops_the_author_gate_for_an_organisation(finders):
     answers, calls = finders
     text = ("wwPDB Consortium (2019). Protein Data Bank: the single global "
@@ -415,6 +470,21 @@ def test_chain_drops_the_author_gate_for_an_organisation(finders):
     find_entry_doi({"n": 9, "text": text, "doi": None})
     assert [c[0] for c in calls] == ["find_doi_by_citation", "find_doi"]
     assert calls[1][2]["author_names"] == []
+
+
+def test_popover_resolves_through_the_chain_then_resolve_doi(finders, monkeypatch):
+    import alexandria.viewer as V
+    answers, calls = finders
+    resolved = []
+    monkeypatch.setattr(metrics, "resolve_doi",
+                        lambda doi: resolved.append(doi) or {"doi": doi})
+    resolve = V.PdfViewerWindow._resolve_reference_blocking  # self unused
+    assert resolve(None, dict(E_DOI)) == {"doi": REC["doi"]}
+    answers["find_doi_by_citation"] = "10.1/hit"
+    assert resolve(None, dict(E_NODOI)) == {"doi": "10.1/hit"}
+    answers["find_doi_by_citation"] = None
+    assert resolve(None, dict(E_NODOI)) is None
+    assert resolved == [REC["doi"], "10.1/hit"]
 
 
 def test_check_refs_uses_the_shared_chain():
@@ -558,3 +628,10 @@ def test_live_lookups_fail_loudly_when_the_network_is_down(no_network):
     assert metrics._fetch_crossref_work_message(REC["doi"]) is None
     assert check_entry(E_DOI, live).verdict == "unchecked"
     assert check_entry(E_NODOI, live).verdict == "unchecked"
+
+
+def test_chain_with_the_network_down_is_quiet_for_the_popover(no_network):
+    entry = dict(AUTHOR_YEAR, doi=None, journal=None)
+    assert find_entry_doi(entry) == (None, None)
+    with metrics.strict_lookups(), pytest.raises(metrics.LookupFailed):
+        find_entry_doi(entry)

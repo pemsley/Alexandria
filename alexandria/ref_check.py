@@ -163,28 +163,45 @@ def find_entry_doi(entry, use_printed=True):
       the real author list) and title + journal + year carry it.
 
     A hit is not evidence that it is the paper printed: the finders
-    accept weak matches. Never enters strict mode itself; inside
-    `metrics.strict_lookups()` a failed request raises `LookupFailed`."""
+    accept weak matches. Never enters strict mode itself. Inside
+    `metrics.strict_lookups()` a strategy whose request failed raises
+    `LookupFailed`; the chain goes on to the next one (so Crossref
+    still answers while OpenAlex is paused), and raises the first
+    failure only when no strategy found a DOI, since "nothing found"
+    would then rest on an incomplete search. Outside strict mode
+    nothing raises."""
     if use_printed and entry.get("doi"):
         return entry["doi"], "entry-doi"
-    if entry.get("surname") and entry.get("year"):
-        doi = metrics.find_doi_by_author_year(
-            entry["surname"], entry["year"], journal=entry.get("journal"))
-        if doi:
-            return doi, "author-year"
     text = entry.get("text") or ""
-    doi = metrics.find_doi_by_citation(text)
-    if doi:
-        return doi, "crossref-biblio"
-    authors_str, year, title, journal = _split_entry_text(text)
-    if title:
-        surnames = (_author_surnames(authors_str)
-                    if _looks_personal(authors_str) else [])
-        doi = metrics.find_doi(
-            title, year=year, author_names=surnames, journal=journal or None)
+    searches = []
+    if entry.get("surname") and entry.get("year"):
+        searches.append(("author-year", lambda: metrics.find_doi_by_author_year(
+            entry["surname"], entry["year"], journal=entry.get("journal"))))
+    searches.append(("crossref-biblio",
+                     lambda: metrics.find_doi_by_citation(text)))
+    searches.append(("title-search", lambda: _title_search(text)))
+    failure = None
+    for strategy, search in searches:
+        try:
+            doi = search()
+        except metrics.LookupFailed as e:
+            failure = failure or e
+            continue
         if doi:
-            return doi, "title-search"
+            return doi, strategy
+    if failure is not None:
+        raise failure
     return None, None
+
+
+def _title_search(text):
+    authors_str, year, title, journal = _split_entry_text(text)
+    if not title:
+        return None
+    surnames = (_author_surnames(authors_str)
+                if _looks_personal(authors_str) else [])
+    return metrics.find_doi(
+        title, year=year, author_names=surnames, journal=journal or None)
 
 
 # --- Is this record the paper the entry describes? ---------------------
@@ -838,9 +855,12 @@ def check_entry(entry, lookups):
     DOI, or has no DOI and is not a journal article, is not-checked. A
     retracted, withdrawn or concern-flagged match becomes retracted.
 
-    Every problem verdict rests on a completed lookup: one that failed
-    (`metrics.LookupFailed`) makes the entry unchecked, and anything
-    else uncertain is unchecked or ok-loose with the difference stated."""
+    Every problem verdict rests on a completed lookup: a failed one
+    (`metrics.LookupFailed`) among those the verdict needs makes the
+    entry unchecked, and anything else uncertain is unchecked or
+    ok-loose with the difference stated. The search for the paper a
+    doi-elsewhere entry meant is not needed for that verdict: when it
+    fails, the reason says so and `intended` stays None."""
     try:
         return _check(entry, lookups)
     except metrics.LookupFailed as e:
@@ -889,7 +909,14 @@ def _check_printed_doi(entry, text, printed, lookups):
                 record["doi"]))
         return _matched(entry, record, match, "entry-doi", extra,
                         "The DOI given resolves to this paper")
-    intended = _intended(entry, text, printed, record, lookups)
+    # The record is positively another paper: that finding stands on its
+    # own, so a failed search for the paper meant only leaves it unnamed.
+    searched = ""
+    try:
+        intended = _intended(entry, text, printed, record, lookups)
+    except metrics.LookupFailed:
+        intended = None
+        searched = "; the search for the cited paper could not be completed"
     return RefResult(
         entry, "doi-elsewhere", record=record, intended=intended,
         differences=list(match.differences),
@@ -897,8 +924,8 @@ def _check_printed_doi(entry, text, printed, lookups):
                     or _retraction(record, "record")),
         published_doi=(intended or {}).get("published_doi"),
         strategy="entry-doi",
-        reason="The DOI given ({}) resolves to a different paper.".format(
-            printed))
+        reason="The DOI given ({}) resolves to a different paper{}.".format(
+            printed, searched))
 
 
 def _intended(entry, text, printed, record, lookups):

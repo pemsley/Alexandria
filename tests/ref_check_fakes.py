@@ -11,7 +11,11 @@ def fake(records=None, finds=None, registered=None, retracted=(), fail=(),
     """A `Lookups` answering from the arguments.
 
     `records`: DOI -> record (absent: None). `finds`: entry text ->
-    (doi, strategy) (absent: (None, None)). `registered`: DOI -> bool
+    (doi, strategy), a complete search, or (doi, strategy, True) for a
+    search some strategy of which failed; `find` returns the 3-tuple
+    (doi, strategy, incomplete) (absent: (None, None, False)). A real
+    search that failed and found nothing raises instead; to fake that,
+    put "find" in `fail`. `registered`: DOI -> bool
     (absent: False). `retracted`: the set the batch lookup returns.
     `abstracts`: DOI -> text (absent: None). A callable whose name
     ("record", "find", "registered", "retracted", "abstract") is in
@@ -31,10 +35,13 @@ def fake(records=None, finds=None, registered=None, retracted=(), fail=(),
             return answer(arg)
         return call
 
+    def find(entry):
+        hit = tuple(finds.get(entry.get("text"), (None, None)))
+        return hit if len(hit) == 3 else hit + (False,)
+
     lookups = Lookups(
         record=lookup("record", lambda doi: records.get(doi)),
-        find=lookup("find",
-                    lambda entry: finds.get(entry.get("text"), (None, None))),
+        find=lookup("find", find),
         registered=lookup("registered", lambda doi: registered.get(doi, False)),
         retracted=lookup("retracted", lambda dois: set(retracted)),
         abstract=lookup("abstract", lambda doi: abstracts.get(doi)))

@@ -239,6 +239,31 @@ def test_failed_search_for_the_intended_paper_keeps_doi_elsewhere():
     assert SEARCH_INCOMPLETE in r.reason
 
 
+def test_incomplete_search_finding_another_paper_leaves_intended_unnamed():
+    e = dict(E_DOI, doi="10.1/other")
+    third = dict(OTHER, doi="10.1/third")
+    r = check_entry(e, fake(records={"10.1/other": OTHER, "10.1/third": third},
+                            finds={NUMBERED: ("10.1/third", "crossref-biblio", True)}))
+    assert r.verdict == "doi-elsewhere" and r.intended is None
+    assert SEARCH_INCOMPLETE in r.reason
+
+
+def test_incomplete_search_finding_the_printed_doi_again_says_so():
+    e = dict(E_DOI, doi="10.1/other")
+    r = check_entry(e, fake(records={"10.1/other": OTHER},
+                            finds={NUMBERED: ("10.1/other", "crossref-biblio", True)}))
+    assert r.verdict == "doi-elsewhere" and r.intended is None
+    assert SEARCH_INCOMPLETE in r.reason
+
+
+def test_incomplete_search_finding_the_intended_paper_is_used():
+    e = dict(E_DOI, doi="10.1/other")
+    r = check_entry(e, fake(records={"10.1/other": OTHER, REC["doi"]: REC},
+                            finds={NUMBERED: (REC["doi"], "crossref-biblio", True)}))
+    assert r.verdict == "doi-elsewhere" and r.intended["doi"] == REC["doi"]
+    assert SEARCH_INCOMPLETE not in r.reason
+
+
 def test_completed_search_finding_nothing_says_nothing_about_it():
     r = check_entry(dict(E_DOI, doi="10.1/other"), fake(records={"10.1/other": OTHER}))
     assert SEARCH_INCOMPLETE not in r.reason
@@ -275,6 +300,68 @@ def test_failed_record_of_a_search_hit_is_unchecked():
 def test_search_hit_whose_record_cannot_be_read_is_unchecked():
     r = check_entry(E_NODOI, fake(finds={NUMBERED: ("10.1/gone", "title-search")}))
     assert r.verdict == "unchecked" and not is_problem(r)
+
+
+SEARCH_INCOMPLETE_BY_SEARCH = "search could not be completed"
+
+
+def test_incomplete_search_hit_that_is_the_paper_is_used():
+    r = check_entry(E_NODOI, fake(records={REC["doi"]: REC},
+                                  finds={NUMBERED: (REC["doi"], "crossref-biblio", True)}))
+    assert r.verdict == "ok-exact" and r.strategy == "crossref-biblio"
+
+
+def test_incomplete_search_hit_that_is_another_paper_is_unchecked():
+    r = check_entry(E_NODOI, fake(records={"10.1/other": OTHER},
+                                  finds={NUMBERED: ("10.1/other", "crossref-biblio", True)}))
+    assert r.verdict == "unchecked" and not is_problem(r)
+    assert r.closest is None and SEARCH_INCOMPLETE_BY_SEARCH in r.reason
+
+
+def test_incomplete_search_hit_whose_record_cannot_be_read_says_so():
+    r = check_entry(E_NODOI, fake(finds={NUMBERED: ("10.1/gone", "title-search", True)}))
+    assert r.verdict == "unchecked" and SEARCH_INCOMPLETE_BY_SEARCH in r.reason
+
+
+def test_incomplete_search_with_no_hit_is_unchecked():
+    r = check_entry(E_NODOI, fake(finds={NUMBERED: (None, None, True)}))
+    assert r.verdict == "unchecked" and SEARCH_INCOMPLETE_BY_SEARCH in r.reason
+
+
+def test_complete_search_hit_that_is_another_paper_stays_not_found():
+    r = check_entry(E_NODOI, fake(records={"10.1/other": OTHER},
+                                  finds={NUMBERED: ("10.1/other", "crossref-biblio", False)}))
+    assert r.verdict == "not-found" and SEARCH_INCOMPLETE_BY_SEARCH not in r.reason
+
+
+TRUNCATED = dict(E_DOI, doi="10.1038/s41586-021-0381")
+_INCOMPLETE_DOI_TEXT = "DOI printed or extracted incompletely"
+
+
+def test_incomplete_search_completing_a_truncated_doi_is_used():
+    r = check_entry(TRUNCATED, fake(
+        registered={TRUNCATED["doi"]: False}, records={REC["doi"]: REC},
+        finds={NUMBERED: (REC["doi"], "crossref-biblio", True)}))
+    assert r.verdict == "ok-loose" and _INCOMPLETE_DOI_TEXT in r.differences
+
+
+@pytest.mark.parametrize("hit,records", [
+    ("10.1/other", {"10.1/other": OTHER}),                    # not a completion
+    (REC["doi"], {REC["doi"]: OTHER}),                       # completion, other paper
+    (None, {}),                                               # nothing
+])
+def test_incomplete_search_behind_an_unregistered_doi_is_unchecked(hit, records):
+    r = check_entry(TRUNCATED, fake(
+        registered={TRUNCATED["doi"]: False}, records=records,
+        finds={NUMBERED: (hit, "crossref-biblio" if hit else None, True)}))
+    assert r.verdict == "unchecked" and SEARCH_INCOMPLETE_BY_SEARCH in r.reason
+
+
+def test_complete_search_behind_an_unregistered_doi_still_says_not_registered():
+    r = check_entry(TRUNCATED, fake(
+        registered={TRUNCATED["doi"]: False}, records={"10.1/other": OTHER},
+        finds={NUMBERED: ("10.1/other", "crossref-biblio", False)}))
+    assert r.verdict == "doi-not-found"
 
 
 def test_unchecked_carries_a_reason():
@@ -456,6 +543,55 @@ def test_chain_without_failure_or_hit_finds_nothing(finders):
     assert find_entry_doi(AUTHOR_YEAR, use_printed=False) == (None, None)
 
 
+def test_chain_names_the_strategies_that_failed(finders):
+    answers, calls = finders
+    answers["find_doi_by_author_year"] = metrics.LookupFailed("OpenAlex paused")
+    answers["find_doi_by_citation"] = "10.1/hit"
+    failed = []
+    assert find_entry_doi(AUTHOR_YEAR, use_printed=False, failed=failed) == \
+        ("10.1/hit", "crossref-biblio")
+    assert failed == ["author-year"]
+
+
+def test_chain_names_no_strategy_when_none_failed(finders):
+    answers, calls = finders
+    answers["find_doi"] = "10.1/hit"
+    failed = []
+    assert find_entry_doi(AUTHOR_YEAR, use_printed=False, failed=failed) == \
+        ("10.1/hit", "title-search")
+    assert failed == []
+
+
+def test_chain_names_every_failed_strategy_before_raising(finders):
+    answers, calls = finders
+    for name in FINDERS:
+        answers[name] = metrics.LookupFailed("down")
+    failed = []
+    with pytest.raises(metrics.LookupFailed):
+        find_entry_doi(AUTHOR_YEAR, use_printed=False, failed=failed)
+    assert failed == ["author-year", "crossref-biblio", "title-search"]
+
+
+def test_live_find_says_whether_the_search_was_complete(finders):
+    answers, calls = finders
+    answers["find_doi_by_citation"] = "10.1/hit"
+    entry = dict(AUTHOR_YEAR, doi=None)
+    assert Lookups.live().find(entry) == ("10.1/hit", "crossref-biblio", False)
+    answers["find_doi_by_author_year"] = metrics.LookupFailed("OpenAlex paused")
+    assert Lookups.live().find(entry) == ("10.1/hit", "crossref-biblio", True)
+
+
+def test_incomplete_search_whose_hit_is_another_paper_is_unchecked(finders, sources):
+    answers, calls = finders
+    crossref, openalex, _ = sources
+    answers["find_doi_by_author_year"] = metrics.LookupFailed("OpenAlex paused")
+    answers["find_doi_by_citation"] = "10.1/other"
+    openalex["10.1/other"] = OTHER
+    r = check_entry(dict(AUTHOR_YEAR, doi=None), Lookups.live())
+    assert r.verdict == "unchecked" and not is_problem(r)
+    assert SEARCH_INCOMPLETE_BY_SEARCH in r.reason
+
+
 def test_entry_whose_search_failed_part_way_is_unchecked_not_not_found(finders):
     answers, calls = finders
     answers["find_doi_by_author_year"] = metrics.LookupFailed("OpenAlex paused")
@@ -587,7 +723,7 @@ def test_live_registered_sends_a_bare_doi(monkeypatch):
 def test_live_find_ignores_the_printed_doi(finders):
     answers, calls = finders
     answers["find_doi_by_citation"] = "10.1/found"
-    assert Lookups.live().find(E_DOI) == ("10.1/found", "crossref-biblio")
+    assert Lookups.live().find(E_DOI) == ("10.1/found", "crossref-biblio", False)
 
 
 def test_live_abstract_comes_from_openalex(sources):

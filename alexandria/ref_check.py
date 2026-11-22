@@ -1179,7 +1179,7 @@ _UPGRADED_BY_RETRACTION = ("ok-exact", "ok-loose", "details-differ")
 @dataclass
 class CheckRun:
     results: list               # RefResult, in entry order
-    retraction_complete: bool   # False when the OpenAlex batch failed (Crossref only)
+    retraction_complete: bool   # False when the OpenAlex batch failed or was skipped by a stop (Crossref only)
 
 
 class _Memo:
@@ -1411,6 +1411,9 @@ def format_report(run):
     could not be checked. Loose and exact matches are not listed; the
     manuscript's file name is never in it."""
     results = run.results
+    if not results:
+        return ("Reference check (0 references)\n\n"
+                "No reference list could be read from this PDF.")
     c = counts(results)
     problems = [r for r in results if is_problem(r)]
     n = len(results)
@@ -1445,7 +1448,7 @@ def format_report(run):
                      "outside Crossref): " + _numbers(skipped))
     if not run.retraction_complete:
         extra.append("Retraction status was checked against Crossref only; "
-                     "OpenAlex was unavailable.")
+                     "the OpenAlex retraction check did not run.")
     if extra:
         lines += [""] + extra
     return "\n".join(lines)

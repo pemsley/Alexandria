@@ -98,7 +98,9 @@ def test_retraction_batch_failure_is_reported_not_fatal():
                                       fail={"retracted"}))
     assert run.results[0].verdict == "ok-exact"
     assert run.retraction_complete is False
-    assert "Crossref only" in format_report(run)
+    text = format_report(run)
+    assert text.endswith("Retraction status was checked against Crossref only; the OpenAlex retraction check did not run.")
+    assert "unavailable" not in text
 
 
 def test_unexpected_exception_in_a_lookup_is_unchecked():
@@ -162,7 +164,9 @@ def test_stop_leaves_retraction_incomplete_and_the_report_says_so():
     run = check_entries([E_DOI], f, should_stop=lambda: bool(done),
                         on_result=done.append)
     assert run.retraction_complete is False
-    assert "Crossref only" in format_report(run)
+    text = format_report(run)
+    assert text.endswith("Retraction status was checked against Crossref only; the OpenAlex retraction check did not run.")
+    assert "unavailable" not in text
 
 
 def test_unexpected_error_is_listed_apart_from_failed_lookups():
@@ -273,8 +277,7 @@ def test_report_exact_text():
 
 def test_report_last_line_only_when_retraction_incomplete():
     text = format_report(run_fixture(False))
-    assert text.endswith("Retraction status was checked against Crossref "
-                         "only; OpenAlex was unavailable.")
+    assert text.endswith("Retraction status was checked against Crossref only; the OpenAlex retraction check did not run.")
 
 
 def test_report_never_lists_loose_or_ok():
@@ -312,3 +315,9 @@ def test_report_words_each_retraction_type(typ, year, doi, expected):
 
 def test_report_has_no_file_name_and_no_ellipsis_glyph():
     assert "…" not in format_report(run_fixture())
+
+
+def test_empty_run_says_no_list_was_read():
+    assert format_report(CheckRun([], True)) == (
+        "Reference check (0 references)\n\n"
+        "No reference list could be read from this PDF.")

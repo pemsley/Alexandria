@@ -349,8 +349,7 @@ Pending features, roughly grouped. Newest at the top of each section.
   **The reference check should use this table too.** The reference
   check (`alexandria/ref_check.py`) currently decides "retracted" from
   OpenAlex `is_retracted` and Crossref `updated-by`. Once the local
-  Retraction Watch table exists it should consult it first, which
-  also removes the dependence on OpenAlex quota for that verdict.
+  Retraction Watch table exists it should consult it.
 
 ## First outside users
 
@@ -1787,9 +1786,11 @@ stops working the moment it is false.
       Until it is, the check runs no model and nothing about it is
       exposed to one.
     - **Volume and pages.** A reference that prints a title is
-      matched on title, authors and year; its volume and page numbers
-      are not compared with the record. Comparing them would catch a
-      right-looking reference whose citation details are wrong.
+      matched on title, authors and year; when the printed title matches
+      the record, volume and pages are not compared (they are compared
+      when no title is printed, and when the printed title differs).
+      Comparing them would catch a right-looking reference whose
+      citation details are wrong.
     - **`.bib` input.** Only a PDF's printed reference list is read.
       A `.bib` file has the entries already split into fields, so it
       would be the easy case.

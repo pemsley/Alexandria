@@ -289,10 +289,10 @@ saved in the sidecar and listed in the sidebar.
 ### Checking a manuscript's references
 
 Before writing a referee report it is worth knowing which references
-are wrong. Alexandria can look for three kinds: a reference whose DOI
-is real but belongs to a different paper, a reference that matches
-nothing in Crossref or OpenAlex, and a cited paper that has been
-retracted.
+are wrong. Alexandria can flag a reference whose DOI is real but
+belongs to a different paper, a DOI that is not registered, a
+reference that matches nothing in Crossref or OpenAlex, details that
+disagree with the record, and a cited paper that has been retracted.
 
 Choose **Open PDF Without Importing…** from the hamburger menu and
 pick the manuscript; it opens in the viewer. Press **Check
@@ -313,7 +313,9 @@ Each row carries one of these verdicts:
 - **NOT FOUND** — no matching record in Crossref or OpenAlex.
 - **DETAILS DIFFER** — the paper was found, but, for example, the
   year printed is not the record's.
-- **RETRACTED** — the paper has a retraction notice.
+- **RETRACTED** — the paper was retracted or withdrawn (a partial
+  retraction counts), or carries an expression of concern; the row
+  says which.
 - **COULD NOT CHECK** — a lookup failed, so nothing is claimed either
   way.
 - **NOT CHECKED** — not a journal article, or registered outside
@@ -321,20 +323,26 @@ Each row carries one of these verdicts:
 
 Click a row to jump to that reference on the page. Expanding it shows
 what the DOI really resolves to, the sentences that cite the
-reference, and the abstract. **Copy report** puts plain text on the
-clipboard for pasting into the referee report; loose matches are
-counted in it but not listed.
+reference (once the viewer has finished mapping the paper's
+citations) and the abstract (when OpenAlex has one). **Copy report**
+puts plain text on the clipboard for pasting into the referee report;
+loose matches are counted in it but not listed.
 
 The manuscript is not imported: no sidecar, thumbnail or index entry
-is made for it, and the results are not saved anywhere. The only
-things sent out are reference strings and DOIs, to Crossref and
-OpenAlex, and bare DOIs to doi.org. No AI model is involved.
+is made for it, and the results are not saved anywhere. The text of
+the references and their DOIs go to Crossref and OpenAlex, with your
+contact address and OpenAlex key if you have configured them, exactly
+as for any other lookup the app makes. Nothing else from the
+manuscript (its text, file name or title) leaves the machine. doi.org
+receives bare DOIs only, with no contact address. No AI model is
+involved.
 
 A loose match or a NOT FOUND is a prompt to look, not a finding:
 reference lists are parsed from PDF text and the parse can be wrong,
 and the databases are incomplete. References that are not journal
-articles are not checked. If OpenAlex is over its quota, retraction
-status comes from Crossref only, and the pane and the report say so.
+articles are not checked. If the OpenAlex retraction lookup fails, is
+over its quota, or the check is stopped, retraction status comes from
+Crossref only, and the pane and the report say so.
 
 The same check runs from a terminal: `python3 check_refs.py
 manuscript.pdf`.

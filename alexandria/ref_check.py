@@ -141,6 +141,11 @@ def _author_surnames(authors_str):
 
 
 # --- Is this record the paper the entry describes? ---------------------
+#
+# No attempt is made to tell which citation style an entry is in, or
+# where its title sits. The question is what in the entry the record
+# explains (its authors, title, journal, year, volume and pages), and
+# what is left over.
 
 @dataclass
 class Match:
@@ -153,21 +158,47 @@ class Match:
 _PARTICLES = {"van", "von", "der", "den", "de", "del", "della", "di", "da",
               "du", "la", "le", "ter", "ten", "bin", "ibn", "al", "el",
               "dos", "das", "do", "st"}
-_YEAR_TOKEN_RE = re.compile(r"(?<!\d)(?:18|19|20)\d\d(?!\d)")
-# Vancouver authors ("Jumper J, Evans R") carry no period after the
-# initials, which _PERSONAL_AUTHOR_RE does not recognise.
-_VANCOUVER_AUTHOR_RE = re.compile(r"[A-Za-z]{2,}\s+[A-Z]{1,3}\s*[,.]")
-# "Surname, I." in any script (_PERSONAL_AUTHOR_RE is Latin-only).
-_ANY_SCRIPT_AUTHOR_RE = re.compile(r"[^\W\d_]{2,},\s*[^\W\d_]\.")
 # Letters NFKD does not decompose; folded to their usual transliteration.
 _FOLD = str.maketrans({
     "ø": "o", "Ø": "O", "æ": "ae", "Æ": "AE",
     "œ": "oe", "Œ": "OE", "ß": "ss", "ł": "l",
     "Ł": "L", "đ": "d", "Đ": "D", "ı": "i",
     "þ": "th", "Þ": "TH"})
-# A split "title" ending in volume and pages is a journal tail.
-_TITLE_TAIL_RE = re.compile(r"\s\d{1,4}\s*[,:]\s*[A-Za-z]?\d[\w–—\-]*\s*$")
-_NOT_LOWER = {"and", "et", "al"} | _PARTICLES
+# Links and identifiers: their digits and words are not evidence.
+_LINK_RE = re.compile(
+    r"https?://\S+|\bwww\.\S+|\bdoi:\s*\S+|\b10\.\d{4,9}/\S+"
+    r"|\bPMID:?\s*\d+|\bPMCID:?\s*PMC\d+|\bPMC\d+|\barXiv:\s*\S+",
+    re.IGNORECASE)
+_ORG_RE = re.compile(
+    r"\b(?:consortium|group|team|collaboration|project|committee|initiative"
+    r"|society|association|network|council|organi[sz]ation|institute"
+    r"|centre|center|laboratory|working|task force)\b")
+_STOP = frozenset("""
+    with from into onto upon that this these those their there which what
+    when where while have been were than then they them also through about
+    between under over after before during without within among across
+    against toward towards other some such only very both each more most
+    does being here""".split())
+_BIBLIO = frozenset("""
+    vol volume pages page issue number part suppl supplement press epub
+    ahead print published online article eds edition editor editors others
+    preprint submitted accepted preparation unpublished erratum corrigendum
+    pubmed pmid pmcid medline crossref google scholar
+    january february march april june july august sept september october
+    november december""".split())
+_DIGITS_RE = re.compile(r"[0-9]+")
+# When the record's title is neither found nor close: this many entry
+# words that the record's authors, journal and bibliographic words do
+# not explain (words of its title included, since the title itself is
+# not what is printed) mean something else is printed where a title
+# would be. Fewer, and the entry prints no title.
+_SOMETHING_ELSE = 3
+# When the record's title is found: this many entry words the record
+# does not explain at all stop it being exact.
+_EXTRA_WORDS = 2
+
+_AGREE, _NEAR, _OFF, _NONE = "agree", "near", "off", "none"
+_ABSENT, _UNPRINTED, _DISAGREE = "record lacks it", "not printed", "disagree"
 
 
 def _strip_marks(text):
@@ -186,6 +217,14 @@ def _norm(text, join_hyphens=True):
         text = re.sub(r"-[ \t]*\n\s*", "", text)
         text = re.sub(r"(?<=\w)-[ \t]+(?=\w)", "", text)
     return re.sub(r"[\W_]+", " ", text.lower()).strip()
+
+
+def _tokens(text):
+    """Comparison words of a record field, hyphenated words also joined:
+    "Cryo-EM" gives cryo, em and cryoem."""
+    text = str(text or "")
+    return (set(_norm(text).split())
+            | set(_norm(re.sub(r"[-‐‑]", "", text)).split()))
 
 
 def _record_surname(first_author):
@@ -207,44 +246,75 @@ def _contains_phrase(haystack_norm, phrase_norm):
         " {} ".format(phrase_norm) in " {} ".format(haystack_norm)
 
 
-def _authors_are_personal(entry_text, authors_str):
-    head = authors_str if authors_str is not None else entry_text[:120]
-    folded = _strip_marks(head)
-    return (_looks_personal(folded)
-            or bool(_VANCOUVER_AUTHOR_RE.search(folded))
-            or bool(_ANY_SCRIPT_AUTHOR_RE.search(head)))
+def _abbreviates(token, word):
+    """"cryst" abbreviates "crystallographica", "natl" "national": same
+    first letter, and the token's letters appear in the word in order."""
+    if not word or token[0] != word[0] or len(token) > len(word):
+        return False
+    rest = iter(word)
+    return all(c in rest for c in token)
+
+
+def _unexplained(entry_norm, known, journal_words):
+    """Entry words the record does not account for, in printed order:
+    words of four letters or more that are not numbers, stop-words,
+    bibliographic words, words in `known`, or abbreviations of a word of
+    the record's journal."""
+    out = []
+    for tok in entry_norm.split():
+        if (len(tok) < 4 or tok in out or tok in known or tok in _STOP
+                or tok in _BIBLIO or any(c.isdigit() for c in tok)
+                or any(_abbreviates(tok, w) for w in journal_words)):
+            continue
+        out.append(tok)
+    return out
+
+
+def _whole_number(value):
+    """int of a purely numeric field ("596", 2021), else None."""
+    text = str(value if value is not None else "").strip()
+    return int(text) if re.fullmatch(r"[0-9]+", text) else None
+
+
+def _page_value(page):
+    """A first page to compare: an int ("583"), or for an article number
+    or letter-prefixed page ("eabm4805", "D439") the whole word, never
+    the digits inside it. None when there is nothing to compare."""
+    number = _whole_number(page)
+    if number is not None:
+        return number
+    word = _norm(page)
+    return word if re.fullmatch(r"[a-z]*[0-9][a-z0-9]*", word) else None
 
 
 def _first_page(pages):
     return re.split(r"[-–—]", str(pages or ""), maxsplit=1)[0].strip()
 
 
-def _standalone_number(number, text):
-    """The number as its own digit run: "66" is found in "D66" and "66,"."""
-    return bool(re.search(r"(?<!\d)" + re.escape(number) + r"(?!\d)", text))
+def _last_page(pages):
+    parts = re.split(r"[-–—]", str(pages or ""), maxsplit=1)
+    return parts[1].strip() if len(parts) == 2 else ""
 
 
-def _plausible_title(title):
-    """Is this split-out segment a printed title, not a journal tail or
-    an author fragment? Titles are several words, at least one of them
-    a lowercase-initial content word ("of", "with", "structure")."""
-    title = (title or "").strip()
-    if not title or _TITLE_TAIL_RE.search(title):
-        return False
-    words = title.split()
-    if len(words) < 3:
-        return False
-    return any(w[:1].islower() and w not in _NOT_LOWER for w in words)
+def _ints(value):
+    return [int(d) for d in _DIGITS_RE.findall(str(value or ""))]
 
 
-def _word_count_text(text):
-    return re.findall(r"[\w']+", text.lower())
+def _number_state(value, printed, unexplained):
+    """Volume or first page: printed, not printed, or contradicted. With
+    every printed number accounted for (years, the record's volume,
+    issue and pages), a missing field is simply not printed; a number
+    nothing explains is where it was printed differently. `printed`
+    holds the entry's digit runs as ints and its words as strings."""
+    if value is None:
+        return _ABSENT
+    if value in printed:
+        return _AGREE
+    return _DISAGREE if unexplained else _UNPRINTED
 
 
-def _title_words_matching(title, entry_text):
-    tokens = _title_token_set(title)
-    haystack = set(_word_count_text(entry_text))
-    return sum(1 for t in tokens if t in haystack), len(tokens)
+def _unprinted_text(name, state):
+    return "record has no " + name if state == _ABSENT else name + " not printed"
 
 
 def same_paper(entry_text, record, printed_doi=None, found_by_search=False):
@@ -253,102 +323,164 @@ def same_paper(entry_text, record, printed_doi=None, found_by_search=False):
     `same` is the lenient test; `exact` is true only when every printed
     field agrees after normalisation alone. Whatever a lenient rule
     accepted is listed in `differences`, so a loose match can never pass
-    for an exact one. Missing evidence gives a loose match, never
-    `same=False`; that needs something printed that disagrees with the
-    record (surname, title, or volume and page on a titleless entry).
-    A year more than one away from the record's sets `year_differs`
-    instead of failing the match. Volume and pages are not compared
-    when the entry prints a title: formats differ too much."""
-    entry_text = entry_text or ""
+    for an exact one, and a `same=False` carries its reason there too.
+
+    The entry is never parsed into fields. The record's first-author
+    surname must be printed. The record's title is then found as a
+    phrase (exact), mostly found (partial), or absent; when absent,
+    the words the record cannot explain decide whether something else
+    is printed where a title would be, or no title is printed at all.
+    An entry with no title is matched on volume and first page; volume
+    and pages are not compared when a title is found (formats differ
+    too much between sources)."""
     record = record or {}
+    text = _LINK_RE.sub(" ", entry_text or "")
+    variants = [_norm(text), _norm(text, join_hyphens=False)]
     diffs = []
-    entry_n = _norm(entry_text)
 
     def no(reason):
         return Match(differences=[reason])
 
-    # Author: the record's first author's family name, as a whole phrase.
-    authors = record.get("authors") or [""]
-    surname_raw = _record_surname(record.get("first_author") or authors[0])
+    # 1. Surname.
+    authors = [str(a) for a in (record.get("authors") or [])
+               if a and str(a).strip()]
+    first_author = str(record.get("first_author")
+                       or (authors[0] if authors else "")).strip()
+    surname_raw = _record_surname(first_author)
     surname = _norm(surname_raw)
-    authors_str, _y, split_title, _j = _split_entry_text(entry_text)
-    if not surname or not _authors_are_personal(entry_text, authors_str):
+    surname_checked = False
+    if not surname:
+        diffs.append("record lists no authors")
+    elif _ORG_RE.search(_norm(first_author)):
         diffs.append("organisation as author")
-    elif not _contains_phrase(entry_n, surname):
+    elif not any(_contains_phrase(v, surname) for v in variants):
         return no("surname {} not printed".format(surname_raw))
-
-    # Year (judged first: the numbers rule below reports whether it held).
-    years = sorted({int(y) for y in _YEAR_TOKEN_RE.findall(entry_text)})
-    try:
-        rec_year = int(record.get("year")) if record.get("year") else None
-    except (TypeError, ValueError):
-        rec_year = None
-    year_diffs = []
-    year_differs = False
-    year_ok = False
-    if rec_year is None:
-        year_diffs.append("record has no year")
-    elif not years:
-        year_diffs.append("no year printed")
-    elif rec_year in years:
-        year_ok = True
     else:
-        nearest = min(years, key=lambda y: (abs(y - rec_year), y))
-        year_ok = abs(nearest - rec_year) <= 1
-        year_differs = not year_ok
-        year_diffs.append("year printed {}, record {}".format(nearest, rec_year))
+        surname_checked = True
 
-    # Title.
-    rec_title = (record.get("title") or "").strip()
+    # 2. Title evidence.
+    known = {"et", "al"}
+    for name in authors + [first_author]:
+        known |= _tokens(name)
+    journal_words = _norm(record.get("journal")).split()
+    rec_title = str(record.get("title") or "").strip()
     title_n = _norm(rec_title)
-    split_title = (split_title or "").strip()
-    titled = _plausible_title(split_title)
-    # A title that can be told apart from the printed tail only when the
-    # parse produced something; None means the entry did not parse at all.
-    unparsed = authors_str is None and not split_title
-    numbers_decide = False
+    title_known = _tokens(rec_title)
+    title_words = _title_token_set(title_n)
+
+    def title_words_found():
+        return max(len(title_words & set(v.split())) for v in variants)
+
+    title_hits = []
+    exact_in = [v for v in variants if _contains_phrase(v, title_n)]
     if not title_n:
         diffs.append("record has no title")
-        numbers_decide = True
+        title = _NONE
+    elif exact_in:
+        title = "exact"
+        extra = min((_unexplained(v, known | title_known, journal_words)
+                     for v in exact_in), key=len)
+    elif any(_title_found_in_text(title_n, v) for v in variants):
+        title = "partial"
     else:
-        found_variant = None
-        for join in (True, False):
-            if _contains_phrase(_norm(entry_text, join), title_n):
-                found_variant = join
-                break
-        if found_variant is not None:
-            if titled:
-                split_n = _norm(split_title, found_variant)
-                if split_n != title_n and _contains_phrase(split_n, title_n):
-                    extra = len(split_n.split()) - len(title_n.split())
-                    diffs.append("title: {} extra word{} printed".format(
-                        extra, "" if extra == 1 else "s"))
-        elif _title_found_in_text(rec_title, entry_text):
-            hits, total = _title_words_matching(rec_title, entry_text)
-            diffs.append("title: {} of {} words match".format(hits, total))
-        elif titled:
-            return no("title not found in entry")
+        # The record's title is not printed, so its words explain
+        # nothing: any that do appear are part of some other title.
+        left = min((_unexplained(v, known, journal_words) for v in variants),
+                   key=len)
+        title_hits = [w for w in left if w in title_known]
+        title = "different" if len(left) >= _SOMETHING_ELSE else _NONE
+
+    # 3. Number evidence.
+    runs = _DIGITS_RE.findall(text)
+    printed = [int(r) for r in runs]
+    year_like = [int(r) for r in runs if len(r) == 4 and 1800 <= int(r) <= 2099]
+    volume = _whole_number(record.get("volume"))
+    page = _page_value(_first_page(record.get("pages")))
+    explained = set(_ints(record.get("volume")) + _ints(record.get("issue"))
+                    + _ints(record.get("pages")))
+    last = _last_page(record.get("pages"))
+    if isinstance(page, int) and page in printed and re.fullmatch(r"[0-9]+", last):
+        # "583-9" and "583-89" abbreviate the last page 589.
+        explained |= {int(last[-k:]) for k in range(1, len(last))}
+    rec_year = _whole_number(record.get("year"))
+    years = {y for y in year_like if y == rec_year or y not in explained}
+    unexplained_numbers = [n for n in printed
+                           if n not in years and n not in explained]
+
+    year_differs = False
+    year_diffs = []
+    if rec_year is None:
+        year = _NONE
+        year_diffs.append("record has no year")
+    elif rec_year in years:
+        year = _AGREE
+    elif not years:
+        year = _NONE
+        year_diffs.append("no year printed")
+    else:
+        nearest = min(years, key=lambda y: (abs(y - rec_year), y))
+        year = _NEAR if abs(nearest - rec_year) <= 1 else _OFF
+        year_differs = year == _OFF
+        year_diffs.append("year printed {}, record {}".format(nearest, rec_year))
+
+    printed_all = set(printed).union(*(v.split() for v in variants))
+    v_state = _number_state(volume, printed_all, unexplained_numbers)
+    p_state = _number_state(page, printed_all, unexplained_numbers)
+
+    # 4. Decision.
+    if title == "exact":
+        if len(extra) >= _EXTRA_WORDS:
+            diffs.append("{} words printed that are not in the record: {}".format(
+                len(extra), ", ".join(extra[:5])))
+    elif title == "partial":
+        found = title_words_found()
+        diffs.append("title wording differs from record"
+                     if found == len(title_words)
+                     else "title: {} of {} words match".format(
+                         found, len(title_words)))
+    elif title == "different":
+        if v_state == p_state == _AGREE and year in (_AGREE, _NEAR):
+            diffs.append(
+                "title differs from record ({} of {} words match); {} agree"
+                .format(title_words_found(), len(title_words),
+                        "year, volume and page" if year == _AGREE
+                        else "volume and page"))
         else:
-            numbers_decide = True
-            if unparsed:
-                diffs.append("title not found; matched on surname, year, "
-                             "volume, page")
-            elif found_by_search:
+            return no("title not found in entry")
+    else:
+        if title_hits:
+            diffs.append("title: {} of {} words match".format(
+                title_words_found(), len(title_words)))
+        wrong = [w for w, s in (("volume {}".format(volume), v_state),
+                                ("page {}".format(page), p_state))
+                 if s == _DISAGREE]
+        if wrong:
+            return no(" and ".join(wrong) + " not among the numbers printed")
+        if v_state == p_state == _AGREE:
+            if found_by_search and not title_hits:
                 diffs.append("no title printed; matched on surname, year, "
                              "volume, page")
-
-    # Entries that print no title (or whose title cannot be compared)
-    # are matched on volume and first page.
-    if numbers_decide:
-        volume = str(record.get("volume") or "").strip()
-        page = _first_page(record.get("pages"))
-        if volume and page:
-            if not (_standalone_number(volume, entry_text)
-                    and _standalone_number(page, entry_text)):
-                return no("volume {} and page {} not printed".format(volume, page))
+        elif _AGREE in (v_state, p_state):
+            diffs.append(_unprinted_text("page", p_state)
+                         if v_state == _AGREE
+                         else _unprinted_text("volume", v_state))
         else:
-            diffs.append("record has no volume or pages; matched on surname "
-                         + ("and year" if year_ok else "only"))
+            if year == _OFF:
+                return no("{}; nothing else to compare".format(year_diffs[0]))
+            if v_state == p_state == _ABSENT:
+                what = "record has no volume or pages"
+            elif v_state == p_state == _UNPRINTED:
+                what = "volume and page not printed"
+            else:
+                what = "{}, {}".format(
+                    _unprinted_text("volume", v_state),
+                    _unprinted_text("page", p_state))
+            basis = [w for w, ok in (("surname", surname_checked),
+                                     ("year", year in (_AGREE, _NEAR))) if ok]
+            diffs.append("{}; {}".format(what, (
+                "matched on surname and year" if len(basis) == 2
+                else "matched on {} only".format(basis[0]) if basis
+                else "nothing printed to match on")))
     diffs.extend(year_diffs)
 
     return Match(same=True, exact=not diffs, year_differs=year_differs,

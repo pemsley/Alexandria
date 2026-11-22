@@ -13,6 +13,14 @@ REC = dict(title="Highly accurate protein structure prediction with AlphaFold",
 NUMBERED = ("Jumper, J. et al. Highly accurate protein structure prediction "
             "with AlphaFold. Nature 596, 583–589 (2021).")
 TITLELESS = "Jumper, J. et al. (2021). Nature, 596, 583–589."
+# The Coot paper as Crossref lists it: every author and the journal, which
+# is what lets an entry's names and journal abbreviation be explained.
+COOT = dict(title="Features and development of Coot", year=2010,
+            authors=["Paul Emsley", "Bernhard Lohkamp", "William G. Scott",
+                     "Kevin Cowtan"],
+            first_author="Paul Emsley",
+            journal="Acta Crystallographica Section D Biological Crystallography",
+            volume="66", pages="486-501", doi="10.1107/S0907444910007493")
 
 
 def test_exact():
@@ -88,7 +96,7 @@ def test_consortium_author_is_capped_at_loose():
 def test_record_without_authors_is_loose():
     m = same_paper(NUMBERED, dict(REC, authors=[], first_author=""),
                    printed_doi=REC["doi"])
-    assert m.same and not m.exact and "organisation as author" in m.differences
+    assert m.same and not m.exact and "record lists no authors" in m.differences
 
 
 def test_titleless_needs_volume_and_page():
@@ -191,20 +199,18 @@ def test_unknown_shape_unmatched_title_is_loose_with_numbers():
     text = "Jumper J, Evans R. Something else entirely here. Nature. 2021;596:583-9."
     m = _same(text)
     assert m.same and not m.exact
-    assert "title not found; matched on surname, year, volume, page" in m.differences
+    assert ("title differs from record (0 of 6 words match); "
+            "year, volume and page agree") in m.differences
     other = _same(text.replace("596:583-9", "601:12-20"))
     assert not other.same and other.differences
 
 
 def test_iucr_titleless():
-    rec = dict(REC, title="Features and development of Coot", year=2010,
-               authors=["Paul Emsley", "Bernhard Lohkamp"], first_author="Paul Emsley",
-               volume="66", pages="486-501")
     text = ("Emsley, P., Lohkamp, B., Scott, W. G. & Cowtan, K. (2010). "
             "Acta Cryst. D66, 486–501.")
-    m = _same(text, rec)
+    m = _same(text, COOT)
     assert m.same and m.exact
-    assert _same(text.replace("D66", "Nature, D66"), rec).same
+    assert _same(text.replace("D66", "Nature, D66"), COOT).same
 
 
 def test_jmb_titleless():
@@ -215,19 +221,16 @@ def test_jmb_titleless():
 
 
 def test_aps_titleless():
-    rec = dict(REC, title="Features and development of Coot", year=2010,
-               authors=["Paul Emsley"], first_author="Paul Emsley",
-               volume="66", pages="486-501")
     text = ("P. Emsley, B. Lohkamp, W. G. Scott, and K. Cowtan, "
             "Acta Cryst. D 66, 486 (2010).")
-    m = _same(text, rec)
+    m = _same(text, COOT)
     assert m.same and m.exact
 
 
 def test_titleless_missing_numbers_on_entry_is_not_same_with_reason():
     m = _same(TITLELESS, dict(REC, volume="601", pages="12-20"))
     assert not m.same
-    assert m.differences == ["volume 601 and page 12 not printed"]
+    assert m.differences == ["volume 601 and page 12 not among the numbers printed"]
 
 
 @pytest.mark.parametrize("text", [
@@ -249,8 +252,11 @@ def test_titleless_record_without_numbers_and_year_is_loose():
     m = _same("Jumper, J. et al. Nature, 596, 583–589.", rec)
     assert m.same and not m.exact and not m.year_differs
     assert "matched on surname only" in " ".join(m.differences)
+    # Ruling round 2: with no title, volume or page to compare, a year two
+    # or more away is the only evidence besides the surname, and it disagrees.
     m = _same(TITLELESS, dict(rec, year=2015))
-    assert m.same and m.year_differs and not m.exact
+    assert not m.same and not m.exact
+    assert m.differences == ["year printed 2021, record 2015; nothing else to compare"]
 
 
 def test_titleless_record_without_year_is_loose():
@@ -282,7 +288,9 @@ def test_extra_printed_words_are_not_exact():
     text = NUMBERED.replace("AlphaFold.", "AlphaFold bound to things.")
     m = _same(text)
     assert m.same and not m.exact
-    assert "title: 3 extra words printed" in m.differences
+    # REC carries no journal, so "nature" is unexplained too.
+    assert ("3 words printed that are not in the record: bound, things, nature"
+            in m.differences)
 
 
 def test_title_needs_word_boundary():
@@ -293,3 +301,221 @@ def test_title_needs_word_boundary():
 def test_surname_absent_says_why():
     m = _same(NUMBERED, dict(REC, first_author="Ann Jones", authors=["Ann Jones"]))
     assert not m.same and m.differences == ["surname Jones not printed"]
+
+
+# --- fix round 2: the controller's cases (evidence, no style parsing) ---
+
+AF_DOI = "10.1038/s41586-021-03819-2"
+MULTIMER = "Protein complex prediction with AlphaFold-Multimer"
+MULTIMER_AGREES = ("title differs from record (3 of 6 words match); "
+                   "year, volume and page agree")
+
+
+@pytest.mark.parametrize("text", [
+    # 1-5: a sibling paper's title over the AlphaFold paper's numbers
+    "Jumper J, Evans R, Pritzel A. {}. Nature 596:583-589 (2021).".format(MULTIMER),
+    "Jumper, J. (2021) {}, Nature, 596, 583–589.".format(MULTIMER),
+    "Jumper, J. et al. {}. Nature 596, 583–589 (2021). https://doi.org/{}".format(
+        MULTIMER, AF_DOI),
+    "Jumper, J. et al. {}. Nature 596, 583–589 (2021). doi:{}".format(MULTIMER, AF_DOI),
+    "J. Jumper, R. Evans, {}, Nature 596 (2021) 583–589.".format(MULTIMER),
+    "Jumper, J. (2021). Protein Complex Prediction With AlphaFold-Multimer. "
+    "Nature, 596, 583–589.",
+])
+def test_wrong_title_over_agreeing_numbers_is_loose(text):
+    m = _same(text)
+    assert m.same and not m.exact
+    assert MULTIMER_AGREES in m.differences
+
+
+def test_one_word_wrong_title_is_not_exact():
+    # 6: "Coot" is one of the record title's words, printed without the rest.
+    m = _same("Emsley, P. (2010). Coot. Acta Cryst. D66, 486–501.", COOT)
+    assert m.same and not m.exact
+    assert m.differences == ["title: 1 of 3 words match"]
+
+
+def test_two_word_wrong_title_is_same():
+    # 6: known limit. "refmac revisited" is two unexplained words, under the
+    # three that mean "something else is printed"; the numbers agree, so
+    # this grades exact. See the round-2 report.
+    m = _same("Emsley, P. (2010). Refmac revisited. Acta Cryst. D66, 486–501.", COOT)
+    assert m.same
+
+
+@pytest.mark.parametrize("text,rec", [
+    # 8-12
+    ("Jumper, J., Evans, R. & Pritzel, A. (2021). Nature, 596, 583–589. "
+     "https://doi.org/" + AF_DOI, REC),
+    ("Jumper, J., Evans, R. & Pritzel, A. (2021). Nature 596, 583–589. "
+     "doi:" + AF_DOI, REC),
+    ("Jumper, J.; Evans, R. Nature 2021, 596, 583–589.", REC),
+    ("J. Jumper, R. Evans, A. Pritzel, Highly accurate protein structure "
+     "prediction with AlphaFold. Nature 596, 583–589 (2021).",
+     dict(REC, authors=["John Jumper", "Richard Evans", "Alexander Pritzel"])),
+    ("J. Jumper et al., Highly accurate protein structure prediction with "
+     "AlphaFold. Nature 596, 583–589 (2021).", REC),
+])
+def test_correct_citation_is_exact(text, rec):
+    m = _same(text, rec)
+    assert m.same and m.exact and m.differences == []
+
+
+def test_in_press_without_page_is_loose():
+    # 13
+    m = _same("Emsley, P., Lohkamp, B., Scott, W. G. & Cowtan, K. (2010). "
+              "Acta Cryst. D66, in the press.", COOT)
+    assert m.same and not m.exact
+    assert m.differences == ["page not printed"]
+
+
+def test_titleless_without_numbers_is_loose():
+    # 14
+    m = _same("Jumper, J. et al. (2021). Nature.")
+    assert m.same and not m.exact
+    assert m.differences == ["volume and page not printed; "
+                             "matched on surname and year"]
+    m = _same("Jumper, J. et al. (2021). Nature, 596.")
+    assert m.same and not m.exact
+    assert m.differences == ["page not printed"]
+
+
+def test_record_without_title_is_loose():
+    # 15
+    m = _same("Jumper, J. et al. (2021). Highly accurate protein structure "
+              "prediction with AlphaFold. Nature.", dict(REC, title=None))
+    assert m.same and not m.exact
+    assert "record has no title" in m.differences
+
+
+def test_extra_words_after_the_exact_title():
+    # 17: against REC, which lists neither Pritzel nor a journal, three
+    # words are unexplained; against a record that explains both, only
+    # "friends" is, and one stray word is tolerated.
+    text = ("Jumper J, Evans R, Pritzel A. Highly accurate protein structure "
+            "prediction with AlphaFold and friends. Nature. 2021;596:583-9.")
+    m = _same(text)
+    assert m.same and not m.exact
+    assert m.differences == ["3 words printed that are not in the record: "
+                             "pritzel, friends, nature"]
+    full = dict(REC, authors=["John Jumper", "Richard Evans", "Alexander Pritzel"],
+                journal="Nature")
+    assert _same(text, full).exact
+
+
+@pytest.mark.parametrize("text,reason", [
+    # 18-20
+    ("Jones, A. & Smith, B. (2019). A survey of cryo-EM methods for membrane "
+     "proteins. J. Struct. Biol. 205, 1–10.", "surname Jumper not printed"),
+    ("Jumper, J. et al. (2021). Nature, 601, 12–20.",
+     "volume 596 and page 583 not among the numbers printed"),
+    ("Jumper, J. et al. {}. Nature 601, 12–20 (2022).".format(MULTIMER),
+     "title not found in entry"),
+])
+def test_not_same_says_why(text, reason):
+    m = _same(text)
+    assert not m.same and not m.exact
+    assert m.differences == [reason]
+
+
+# --- fix round 2: found by the implementer's probe (realistic records) ---
+
+# The AlphaFold paper as Crossref lists it: a journal, and the authors an
+# entry prints. Against it nothing in a correct entry is left unexplained,
+# so a wrong title's words are all that remain.
+AF_FULL = dict(REC, journal="Nature", issue="7873",
+               authors=["John Jumper", "Richard Evans", "Alexander Pritzel",
+                        "Tim Green", "Michael Figurnov", "Olaf Ronneberger"])
+
+
+@pytest.mark.parametrize("text", [
+    "Jumper J, Evans R, Pritzel A. {}. Nature 596:583-589 (2021).".format(MULTIMER),
+    "Jumper, J. et al. {}. Nature 596, 583–589 (2021).".format(MULTIMER),
+    "Jumper, J. et al. Applying and improving AlphaFold at CASP14. "
+    "Nature 596, 583–589 (2021).",
+    "Jumper J, Evans R, Pritzel A, et al. Applying and improving AlphaFold "
+    "at CASP14. Nature. 2021;596:583-9.",
+    "Jumper, J. et al. Accurate structure prediction. Nature 596, 583–589 (2021).",
+    "Jumper, J. et al. Structure prediction. Nature 596, 583–589 (2021).",
+])
+def test_wrong_title_against_a_full_record_is_not_exact(text):
+    # Only two of the Multimer title's words are missing from the record's
+    # title; the shared ones ("protein", "prediction", "alphafold") are
+    # evidence that a title is printed, not words the record explains.
+    m = _same(text, AF_FULL)
+    assert m.same and not m.exact
+    assert any(d.startswith("title") for d in m.differences)
+
+
+def test_correct_entries_against_a_full_record_stay_exact():
+    for text in (NUMBERED, TITLELESS,
+                 "Jumper J, Evans R, Pritzel A, et al. Highly accurate protein "
+                 "structure prediction with AlphaFold. Nature. 2021 Aug;"
+                 "596(7873):583-589. doi: 10.1038/s41586-021-03819-2. "
+                 "Epub 2021 Jul 15. PMID: 34265844; PMCID: PMC8371605.",
+                 "Jumper, J.; Evans, R.; Pritzel, A. Nature 2021, 596, 583–589."):
+        m = _same(text, AF_FULL)
+        assert m.same and m.exact, (text, m)
+
+
+AFDB = dict(title="AlphaFold Protein Structure Database: massively expanding "
+                  "the structural coverage of protein-sequence space with "
+                  "high-accuracy models", year=2022,
+            authors=["Mihaly Varadi", "Stephen Anyango", "Mandar Deshpande"],
+            first_author="Mihaly Varadi", journal="Nucleic Acids Research",
+            volume="50", issue="D1", pages="D439-D444")
+HUMPHREYS = dict(title="Computed structures of core eukaryotic protein complexes",
+                 year=2021, authors=["Ian R. Humphreys", "Jimin Pei"],
+                 first_author="Ian R. Humphreys", journal="Science",
+                 volume="374", issue="6573", pages="eabm4805")
+
+
+@pytest.mark.parametrize("text,rec", [
+    ("Varadi, M. et al. AlphaFold Protein Structure Database. "
+     "Nucleic Acids Res. 50, D439–D444 (2022).", AFDB),
+    ("Varadi M, Anyango S, Deshpande M, et al. AlphaFold Protein Structure "
+     "Database. Nucleic Acids Res. 2022;50(D1):D439-D444.", AFDB),
+    ("Humphreys, I. R. et al. Core eukaryotic complexes. Science 374, "
+     "eabm4805 (2021).", HUMPHREYS),
+])
+def test_shortened_title_with_article_number_is_not_accused(text, rec):
+    # A page that is not a number ("D439", "eabm4805") is compared as a
+    # whole word, so a correct entry that drops a subtitle still has its
+    # volume and page to agree on.
+    m = _same(text, rec)
+    assert m.same and not m.exact
+    assert any(d.startswith("title differs from record") for d in m.differences)
+
+
+def test_article_number_as_page():
+    m = _same("Varadi, M., Anyango, S., Deshpande, M. et al. (2022). "
+              "Nucleic Acids Res. 50, D439–D444.", AFDB)
+    assert m.same and m.exact
+    m = _same("Humphreys, I. R., Pei, J. et al. (2021). Science, 374, eabm4806.",
+              HUMPHREYS)
+    assert not m.same
+    assert m.differences == ["page eabm4805 not among the numbers printed"]
+
+
+@pytest.mark.parametrize("text,rec,expected", [
+    # An identifier's digits are not a page printed differently.
+    ("Jumper J, et al. Nature. 2021;596. PMID: 34265844; PMCID: PMC8371605.",
+     AF_FULL, ["page not printed"]),
+    # The record's issue accounts for "(7873)".
+    ("Jumper, J. et al. (2021). Nature 596(7873).", AF_FULL, ["page not printed"]),
+    # "583-9" abbreviates the last page; no volume is printed.
+    ("Jumper J, Evans R, Pritzel A, et al. Nature. 2021;583-9.", AF_FULL,
+     ["volume not printed"]),
+    # A volume in the 1800-2099 range is not a year printed.
+    ("Smith, J. (2020). Biochim. Biophys. Acta 1864, 129–135.",
+     dict(title="Some protein", year=2020, authors=["Jo Smith"],
+          first_author="Jo Smith", journal="Biochimica et Biophysica Acta",
+          volume="1864", pages="129-135"), []),
+    ("Smith, J. Biochim. Biophys. Acta 1864, 129–135.",
+     dict(title="Some protein", year=2020, authors=["Jo Smith"],
+          first_author="Jo Smith", journal="Biochimica et Biophysica Acta",
+          volume="1864", pages="129-135"), ["no year printed"]),
+])
+def test_numbers_the_record_explains(text, rec, expected):
+    m = _same(text, rec)
+    assert m.same and m.differences == expected

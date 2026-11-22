@@ -2116,6 +2116,8 @@ class BrowserWindow(Adw.ApplicationWindow):
         discover_section.append("Subscriptions…", "win.subscriptions")
         hamburger_menu.append_section(None, discover_section)
         tools_section = Gio.Menu()
+        tools_section.append(
+            "Open PDF Without Importing…", "win.open-pdf-no-import")
         tools_section.append("Toggle terminal", "win.toggle-terminal")
         tools_section.append("Fetch JATS full text…", "win.jats-backfill")
         hamburger_menu.append_section(None, tools_section)
@@ -2985,6 +2987,7 @@ class BrowserWindow(Adw.ApplicationWindow):
             ("subscriptions", self._open_subscriptions),
             ("authors",       self._open_authors),
             ("preferences",   self._open_preferences),
+            ("open-pdf-no-import", self._on_open_pdf_no_import),
             ("toggle-terminal", self._on_toggle_terminal),
             ("jats-backfill", self._on_jats_backfill),
             ("shortcuts",     self._open_shortcuts),
@@ -3013,6 +3016,33 @@ class BrowserWindow(Adw.ApplicationWindow):
 
         open_cat_action.connect("activate", _open_cat_activate)
         self.add_action(open_cat_action)
+
+    # --- Open without importing (confidential manuscripts) --------------
+
+    def _on_open_pdf_no_import(self, _btn):
+        dlg = Gtk.FileDialog()
+        dlg.set_title("Open PDF without importing")
+        f = Gtk.FileFilter()
+        f.set_name("PDF files")
+        f.add_pattern("*.pdf")
+        f.add_pattern("*.PDF")
+        store = Gio.ListStore.new(Gtk.FileFilter)
+        store.append(f)
+        dlg.set_filters(store)
+        dlg.set_default_filter(f)
+        dlg.open(self, None, self._on_open_pdf_no_import_chosen)
+
+    def _on_open_pdf_no_import_chosen(self, dlg, result):
+        try:
+            gfile = dlg.open_finish(result)
+        except GLib.Error:
+            return
+        path = gfile.get_path() if gfile else None
+        if path:
+            self._open_pdf_without_importing(path)
+
+    def _open_pdf_without_importing(self, path):
+        viewer.open_viewer(self, path, None)
 
     # --- Import (file dialog + background thread) -----------------------
 

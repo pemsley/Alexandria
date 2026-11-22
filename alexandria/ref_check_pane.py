@@ -1,7 +1,8 @@
 """The reference check's results pane: a bottom pane listing one row per
-reference of a manuscript, each with a verdict chip and one line of
-evidence. The viewer owns the check itself; this widget only shows what
-it is told (start / set_result / finish) and calls back for the rest.
+reference of a manuscript, each with a verdict chip, a line of evidence
+and, dim, the reference as printed. The viewer owns the check itself;
+this widget only shows what it is told (start / set_result / finish /
+set_busy) and calls back for the rest.
 
 Nothing here prints or logs entry text.
 """
@@ -17,21 +18,15 @@ from alexandria import ref_check  # noqa: E402
 FILTERS = ("problems", "problems+loose", "all")
 _FILTER_LABELS = ("Problems", "Problems and loose matches", "All")
 
-_LABELS = {
-    "ok-exact": "EXACT", "ok-loose": "LOOSE MATCH",
-    "doi-elsewhere": "DOI ELSEWHERE", "doi-not-found": "DOI NOT FOUND",
-    "not-found": "NOT FOUND", "details-differ": "DETAILS DIFFER",
-    "retracted": "RETRACTED", "unchecked": "COULD NOT CHECK",
-    "not-checked": "NOT CHECKED",
-}
-
-# Summary order, with the wording of each group.
+# Summary order, with the wording of each group. An expression of
+# concern is a retracted result, counted apart.
+_CONCERN = "concern"
 _SUMMARY_ORDER = (
     ("ok-exact", "exact"), ("ok-loose", "loose"),
     ("doi-elsewhere", "DOI elsewhere"), ("doi-not-found", "DOI not found"),
     ("not-found", "not found"), ("details-differ", "details differ"),
-    ("retracted", "retracted"), ("unchecked", "could not check"),
-    ("not-checked", "not checked"),
+    ("retracted", "retracted"), (_CONCERN, "concern"),
+    ("unchecked", "could not check"), ("not-checked", "not checked"),
 )
 
 
@@ -47,6 +42,8 @@ def summary_text(results, total, done, retraction_complete=True):
             return "Checking {}...".format(_plural(total))
         return "Checking {} ({} done)...".format(_plural(total), done)
     c = ref_check.counts(results)
+    c[_CONCERN] = sum(1 for r in results if ref_check.is_concern(r))
+    c["retracted"] -= c[_CONCERN]
     groups = ["{} {}".format(c[v], word) for v, word in _SUMMARY_ORDER if c[v]]
     text = "{}: {}".format(_plural(total), ", ".join(groups))
     if not retraction_complete:
@@ -63,7 +60,13 @@ def row_visible(result, mode):
 
 
 def verdict_label(verdict):
-    return _LABELS[verdict]
+    return ref_check.verdict_label(verdict).upper()
+
+
+def chip_label(result):
+    """The chip's text: the verdict's label, or for a retracted result
+    what happened to the paper (RETRACTED, WITHDRAWN, CONCERN, ...)."""
+    return ref_check.result_label(result).upper()
 
 
 def _chip_class(verdict):
@@ -139,6 +142,40 @@ def _short_record(record):
     return ", ".join(b for b in bits if b)
 
 
+def _first_author_year(record):
+    """'Ann Jones 2019' for a closest-record line."""
+    authors = record.get("authors") or []
+    bits = [record.get("first_author") or (authors[0] if authors else None),
+            str(record["year"]) if record.get("year") else None]
+    return " ".join(b for b in bits if b) or "an unnamed record"
+
+
+def _printed(entry):
+    return " ".join((entry.get("text") or "").split())
+
+
+# Whose retraction a doi-elsewhere row reports.
+_RETRACTION_OF = {"record": "The paper the DOI resolves to",
+                  "intended": "The paper probably meant"}
+
+
+def _retraction_line(r):
+    """The retraction sentence for result `r`, naming which paper it is
+    of when that is not the paper cited."""
+    who = (_RETRACTION_OF.get(r.retraction.get("of"), "The cited paper")
+           if r.verdict == "doi-elsewhere" else "The cited paper")
+    return ref_check.retraction_sentence(r.retraction, who)
+
+
+def _with_basis(sentence, differences):
+    """'<sentence> (matched to the printed reference on <differences>).',
+    as the copied report words a retraction found by a loose match."""
+    if not differences:
+        return sentence
+    return "{} (matched to the printed reference on {}).".format(
+        sentence.rstrip("."), "; ".join(differences))
+
+
 class _Row(Gtk.ListBoxRow):
     def __init__(self, pane, entry):
         super().__init__()
@@ -189,21 +226,23 @@ class _Row(Gtk.ListBoxRow):
         self._expanded = False
         self._clear_head()
         self._head.append(self._number())
-        chip = Gtk.Label(label=verdict_label(result.verdict),
-                         valign=Gtk.Align.START)
+        chip = Gtk.Label(label=chip_label(result), valign=Gtk.Align.START)
         chip.add_css_class("ref-chip")
         cls = _chip_class(result.verdict)
         if cls:
             chip.add_css_class(cls)
         else:
             chip.add_css_class("dim-label")
+        self._chip = chip
         self._head.append(chip)
         evidence = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
-        for line in self._evidence_lines(result):
-            label = _text_label(line, wrap=False)
+        self._line_labels = []
+        for line, dim in self._row_lines(result):
+            label = _text_label(line, wrap=False, dim=dim)
             label.set_ellipsize(Pango.EllipsizeMode.END)
             label.set_max_width_chars(80)
             evidence.append(label)
+            self._line_labels.append(label)
         self._head.append(evidence)
         toggle = Gtk.Button(icon_name="pan-down-symbolic",
                             valign=Gtk.Align.START,
@@ -214,17 +253,35 @@ class _Row(Gtk.ListBoxRow):
         self._head.append(toggle)
 
     @staticmethod
-    def _evidence_lines(r):
+    def _row_lines(r):
+        """[(text, dim), ...] for the collapsed row. A doi-elsewhere row:
+        what is printed, what the DOI is, what differs, and whose
+        retraction. Any other: one line of evidence (what differs when
+        anything does, else the reason), then, dim, the reference as
+        printed, so that every row says which reference it is."""
+        printed = _printed(r.entry)
+        differences = "; ".join(r.differences)
         if r.verdict == "doi-elsewhere":
-            lines = ["printed: " + " ".join((r.entry.get("text") or "").split()),
-                     "DOI is: " + _short_record(r.record or {})]
+            lines = [("printed: " + printed, False),
+                     ("DOI is: " + _short_record(r.record or {}), False)]
+            if differences:
+                lines.append((differences, False))
             if r.retraction:
-                lines.append(_retraction_text(r.retraction))
+                lines.append((_retraction_line(r), False))
             return lines
-        if (r.verdict in ("ok-loose", "details-differ", "not-found")
-                and r.differences):
-            return ["; ".join(r.differences)]
-        return [r.reason or ""]
+        if r.verdict == "retracted" and r.retraction:
+            first = _with_basis(_retraction_line(r), r.differences)
+        elif r.verdict == "not-found" and r.closest and differences:
+            first = "closest record: {} — {}".format(
+                _first_author_year(r.closest), differences)
+        else:
+            first = differences or r.reason or ""
+        return [(first, False), (printed, True)]
+
+    @staticmethod
+    def _evidence_lines(r):
+        """The collapsed row's lines, as text."""
+        return [text for text, _dim in _Row._row_lines(r)]
 
     def toggle(self):
         if self.result is None:
@@ -243,9 +300,16 @@ class _Row(Gtk.ListBoxRow):
         r = self.result
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
                       margin_start=48, margin_top=4)
+        if r.reason and r.reason not in self._evidence_lines(r):
+            box.append(_text_label(r.reason, selectable=True))
         box.append(_text_label("As printed", dim=True))
-        box.append(_text_label(" ".join((r.entry.get("text") or "").split()),
-                               selectable=True))
+        box.append(_text_label(_printed(r.entry), selectable=True))
+        if r.differences:
+            box.append(_text_label(
+                "What differs from the closest record"
+                if r.verdict == "not-found" else "What differs", dim=True))
+            for difference in r.differences:
+                box.append(_text_label(difference, selectable=True))
         for heading, rec in (("Record", r.record),
                              ("Probably meant", r.intended),
                              ("Closest record", r.closest)):
@@ -258,9 +322,8 @@ class _Row(Gtk.ListBoxRow):
                     box.append(_text_label(
                         '<a href="https://doi.org/{0}">{0}</a>'.format(doi),
                         selectable=True, markup=True))
-        if r.retraction:
-            box.append(_text_label(_retraction_text(r.retraction),
-                                   selectable=True))
+        if r.retraction and r.verdict != "retracted":
+            box.append(_text_label(_retraction_line(r), selectable=True))
         if r.published_doi:
             box.append(_text_label(
                 "Published version: " + r.published_doi, selectable=True,
@@ -278,6 +341,11 @@ class _Row(Gtk.ListBoxRow):
                 button.set_child(label)
                 button.connect("clicked", lambda _b, j=jump: j())
                 box.append(button)
+        self._abstract_heading = _text_label(
+            "Abstract of the paper the DOI resolves to"
+            if r.verdict == "doi-elsewhere" else "Abstract", dim=True)
+        self._abstract_heading.set_visible(False)
+        box.append(self._abstract_heading)
         self._abstract = _text_label("", selectable=True)
         self._abstract.set_visible(False)
         box.append(self._abstract)
@@ -289,7 +357,8 @@ class _Row(Gtk.ListBoxRow):
         if self._abstract_fetched or not doi:
             return
         self._abstract_fetched = True
-        label, abstract_for = self._abstract, self.pane.abstract_for
+        labels = (self._abstract_heading, self._abstract)
+        abstract_for = self.pane.abstract_for
 
         def work():
             try:
@@ -297,29 +366,22 @@ class _Row(Gtk.ListBoxRow):
             except Exception:
                 text = None
             if text:
-                GLib.idle_add(_show_abstract, label, text)
+                GLib.idle_add(_show_abstract, labels, text)
 
         threading.Thread(target=work, daemon=True).start()
 
 
-def _show_abstract(label, text):
+def _show_abstract(labels, text):
+    heading, label = labels
     label.set_text(text)
     label.set_visible(True)
+    heading.set_visible(True)
     return GLib.SOURCE_REMOVE
-
-
-def _retraction_text(ret):
-    bits = [ret.get("label") or "Retraction"]
-    if ret.get("year"):
-        bits.append("({})".format(ret["year"]))
-    if ret.get("doi"):
-        bits.append(ret["doi"])
-    return " ".join(bits)
 
 
 class RefCheckPane(Gtk.Box):
     def __init__(self, on_jump_to_entry, citing_sentences_for, abstract_for,
-                 on_retry, on_close):
+                 on_retry, on_close, on_check_again=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         _ensure_css()
         self.on_jump_to_entry = on_jump_to_entry
@@ -327,6 +389,7 @@ class RefCheckPane(Gtk.Box):
         self.abstract_for = abstract_for
         self.on_retry = on_retry
         self.on_close = on_close
+        self.on_check_again = on_check_again
         self.results = []
         self._rows = []
         self._slots = []
@@ -358,6 +421,10 @@ class RefCheckPane(Gtk.Box):
         self._retry = Gtk.Button(label="Retry", visible=False)
         self._retry.connect("clicked", self._retry_clicked)
         footer.append(self._retry)
+        self._again = Gtk.Button(label="Check again", sensitive=False,
+                                 tooltip_text="Look every reference up again")
+        self._again.connect("clicked", self._again_clicked)
+        footer.append(self._again)
         self._copy = Gtk.Button(label="Copy report", sensitive=False)
         self._copy.connect("clicked", self._copy_clicked)
         footer.append(self._copy)
@@ -380,6 +447,7 @@ class RefCheckPane(Gtk.Box):
         self._run = None
         self._copy.set_sensitive(False)
         self._retry.set_visible(False)
+        self.set_busy(True)
         self._set_mode("all")
         for entry in entries:
             row = _Row(self, entry)
@@ -411,8 +479,14 @@ class RefCheckPane(Gtk.Box):
         self._copy.set_sensitive(True)
         self._retry.set_visible(
             any(r.verdict == "unchecked" for r in self.results))
+        self.set_busy(False)
         self._set_mode("problems+loose")
         self._update_summary()
+
+    def set_busy(self, busy):
+        """While a check or a retry runs, neither can be started again."""
+        self._again.set_sensitive(not busy)
+        self._retry.set_sensitive(not busy)
 
     # -- internals ---------------------------------------------------
 
@@ -446,6 +520,10 @@ class RefCheckPane(Gtk.Box):
 
     def _activated(self, _list, row):
         self.on_jump_to_entry(row.entry)
+
+    def _again_clicked(self, _button):
+        if self.on_check_again is not None:
+            self.on_check_again()
 
     def _retry_clicked(self, _button):
         self.on_retry([r.entry for r in self.results

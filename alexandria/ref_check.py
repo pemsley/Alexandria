@@ -1000,6 +1000,11 @@ _RETRACTION_LABELS = {
     "expression_of_concern": "Concern"}
 
 
+def verdict_label(verdict):
+    """"Loose match", "DOI elsewhere", ... for a verdict."""
+    return _VERDICT_LABELS[verdict]
+
+
 def result_label(result):
     """A result's short label: its verdict's, except that a retracted
     result is labelled by what happened to the paper (Retracted,
@@ -1007,7 +1012,13 @@ def result_label(result):
     if result.verdict == "retracted":
         return _RETRACTION_LABELS.get(
             (result.retraction or {}).get("type"), "Retracted")
-    return _VERDICT_LABELS[result.verdict]
+    return verdict_label(result.verdict)
+
+
+def is_concern(result):
+    """True for a result flagged for an expression of concern only."""
+    return (result.verdict == "retracted"
+            and (result.retraction or {}).get("type") == _CONCERN)
 
 
 def check_entry(entry, lookups):
@@ -1554,6 +1565,13 @@ def _retraction_sentence(r, who=None):
                else r.record)
         who = _describe(rec, with_title=False) if rec else "The cited paper"
         who = who[:1].upper() + who[1:]
+    return retraction_sentence(ret, who)
+
+
+def retraction_sentence(ret, who):
+    """'<who> was retracted in 2022 (notice: ...).', '<who> has an
+    expression of concern.', '<who> is marked as retracted in OpenAlex.'
+    for a result's `retraction`."""
     year, notice = ret.get("year"), ret.get("doi")
     if ret.get("source") == "openalex":
         return "{} {}.".format(who, _OPENALEX_RETRACTED)

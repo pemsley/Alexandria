@@ -123,17 +123,14 @@ def _open_doc(pdf_path):
     return Poppler.Document.new_from_gfile(gfile, None, None)
 
 
-def _page_lines(page, numbered=None):
-    """Return [(text, x1, y1, x2, y2), ...] for one page's visual
-    lines. Coordinates are in PDF points with the origin at the top
-    of the page (poppler-glib convention).
+def _page_raw(page):
+    """One page's visual lines, as `(char_lines, None)` when poppler's
+    text layout aligns with its text (each line a list of (char, rect),
+    coordinates in PDF points from the page top), else
+    `(None, [(text, x1, y1, x2, y2), ...])` positionless fallback lines.
 
     Uses get_text_layout() so column-aware reading order can be
-    reconstructed; falls back to positionless lines if the layout
-    array can't be aligned with get_text().
-
-    A page with a column of margin line numbers appends True to
-    `numbered` (when given)."""
+    reconstructed."""
     text = page.get_text() or ""
     res = page.get_text_layout()
     if isinstance(res, tuple):
@@ -142,15 +139,13 @@ def _page_lines(page, numbered=None):
         rects = res
         ok = rects is not None
     if not ok or rects is None:
-        return _fallback_lines(text)
+        return None, _fallback_lines(text)
     if len(rects) == len(text):
-        return _zip_into_lines(text, rects, split_on_newline=True,
-                               numbered=numbered)
+        return _zip_into_lines(text, rects, split_on_newline=True), None
     no_nl = text.replace("\n", "")
     if len(rects) == len(no_nl):
-        return _zip_into_lines(no_nl, rects, split_on_newline=False,
-                               numbered=numbered)
-    return _fallback_lines(text)
+        return _zip_into_lines(no_nl, rects, split_on_newline=False), None
+    return None, _fallback_lines(text)
 
 
 def _fallback_lines(text):
@@ -158,7 +153,7 @@ def _fallback_lines(text):
             for i, line in enumerate(text.splitlines())]
 
 
-def _zip_into_lines(text, rects, split_on_newline, numbered=None):
+def _zip_into_lines(text, rects, split_on_newline):
     """Group character/rect pairs into lines. When poppler emits
     explicit '\\n' characters we split on those; otherwise we split
     on a vertical jump in the y-coordinate.
@@ -192,13 +187,7 @@ def _zip_into_lines(text, rects, split_on_newline, numbered=None):
         cur.append((ch, r))
         last_y = r.y1
     pending.append(cur)
-    out = []
-    stripped = _strip_margin_numbers(pending)
-    if numbered is not None and sum(map(len, stripped)) < sum(map(len, pending)):
-        numbered.append(True)
-    for chars in stripped:
-        _flush_line(chars, out)
-    return out
+    return pending
 
 
 # Zero-width characters that some publishers (Springer in particular)
@@ -234,28 +223,45 @@ def _leading_number(chars):
     return n
 
 
-def _strip_margin_numbers(char_lines):
-    """Drop the running line numbers from one page's lines.
+def _margin_edges(chars, n):
+    return (("x2", round(chars[n - 1][1].x2 * 2) / 2),
+            ("x1", round(chars[0][1].x1 * 2) / 2))
 
-    A margin number is a leading digit run (see `_leading_number`)
-    whose right edge, or left edge, is shared by most of the page's
-    lines: line numbers form a column down the page, while chance
-    digits at the start of a line (table rows, axis labels) do not."""
-    def edges(chars, n):
-        return (("x2", round(chars[n - 1][1].x2 * 2) / 2),
-                ("x1", round(chars[0][1].x1 * 2) / 2))
 
-    runs = [_leading_number(chars) for chars in char_lines]
-    votes = {}
-    for chars, n in zip(char_lines, runs):
-        if n:
-            for key in edges(chars, n):
-                votes[key] = votes.get(key, 0) + 1
-    need = max(_MARGIN_MIN_LINES, _MARGIN_MIN_SHARE * len(char_lines))
-    column = {k for k, c in votes.items() if c >= need}
+def _margin_column(pages):
+    """The edge (right or left, rounded) shared by the margin line
+    numbers of the document, or None.
+
+    `pages` is a list of per-page char-line lists. A page votes for an
+    edge when most of its lines start with a digit run (see
+    `_leading_number`) ending or starting there: line numbers form a
+    column down the page, while chance digits at the start of a line
+    (table rows, axis labels) do not. The decision is made once for
+    the document, so a short last page or a page of unnumbered floats
+    is stripped too."""
+    wins = {}
+    for char_lines in pages:
+        votes = {}
+        for chars in char_lines:
+            n = _leading_number(chars)
+            if n:
+                for key in _margin_edges(chars, n):
+                    votes[key] = votes.get(key, 0) + 1
+        need = max(_MARGIN_MIN_LINES, _MARGIN_MIN_SHARE * len(char_lines))
+        for key, count in votes.items():
+            if count >= need:
+                wins[key] = wins.get(key, 0) + 1
+    if not wins:
+        return None
+    return max(wins, key=wins.get)
+
+
+def _strip_margin_numbers(char_lines, column):
+    """`char_lines` without the line numbers on the `column` edge."""
     out = []
-    for chars, n in zip(char_lines, runs):
-        if n and column.intersection(edges(chars, n)):
+    for chars in char_lines:
+        n = _leading_number(chars)
+        if n and column in _margin_edges(chars, n):
             chars = chars[n:]
         if chars:
             out.append(chars)
@@ -278,10 +284,23 @@ def _flush_line(chars, out):
 
 def _doc_lines(doc, numbered=None):
     """[(page_idx, text, x1, y1, x2, y2), ...] across all pages.
-    `numbered`: see `_page_lines`."""
+    Appends True to `numbered` (when given) if the document carries
+    margin line numbers, which are dropped."""
+    raw = [_page_raw(doc.get_page(pi)) for pi in range(doc.get_n_pages())]
+    column = _margin_column([c for c, _ in raw if c is not None])
+    if column is not None and numbered is not None:
+        numbered.append(True)
     out = []
-    for pi in range(doc.get_n_pages()):
-        for line in _page_lines(doc.get_page(pi), numbered):
+    for pi, (char_lines, fallback) in enumerate(raw):
+        if char_lines is None:
+            lines = fallback
+        else:
+            if column is not None:
+                char_lines = _strip_margin_numbers(char_lines, column)
+            lines = []
+            for chars in char_lines:
+                _flush_line(chars, lines)
+        for line in lines:
             out.append((pi,) + line)
     return out
 
@@ -616,8 +635,9 @@ def parse_bibliography(pdf_path):
                 page_first_marker_y[pi] = y1
 
     def _shape(rec):
-        # a page number at either end does not make two headers differ
-        return rec[1].lower().strip("0123456789 \t")
+        # a page number standing apart at either end does not make two
+        # headers differ (digits glued to a word, as in a DOI, do)
+        return re.sub(r"^\d+\s+|\s+\d+$", "", rec[1].strip().lower())
 
     def _above_first_marker(rec):
         return (not _is_marker(rec)

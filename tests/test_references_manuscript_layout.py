@@ -114,3 +114,58 @@ def test_latex_lineno_author_year_references():
 
 def test_libreoffice_line_numbers_numbered_references():
     _check_typeset("libreoffice_numbered.pdf", lambda n: "Smith, J. and Jones")
+
+
+def _make_numbered_lines(tmp_path, lines, name):
+    """A line-numbered, double-spaced PDF of exactly `lines`, 28 lines
+    to a page (first page starts with them, no body text)."""
+    import cairo
+    path = str(tmp_path / name)
+    surf = cairo.PDFSurface(path, 612, 792)
+    cr = cairo.Context(surf)
+    cr.select_font_face("serif")
+    cr.set_font_size(11)
+    y = 72.0
+    for i, text in enumerate(lines, 1):
+        if y > 792 - 72:
+            cr.show_page()
+            y = 72.0
+        cr.move_to(40, y)
+        cr.show_text(str(i))
+        cr.move_to(90, y)
+        cr.show_text(text)
+        y += 24
+    cr.show_page()
+    surf.finish()
+    return path
+
+
+def test_short_last_page_still_loses_its_margin_numbers(tmp_path):
+    """Two lines on the last page: too few for a per-page vote."""
+    lines = ["References"] + [
+        "%d. Smith, J. & Jones, K. (2019). Title number %d. PNAS 116, 1-10."
+        % (n, n) for n in range(1, 58)]
+    assert len(lines) == 2 * 28 + 2
+    entries = R.parse_bibliography(
+        _make_numbered_lines(tmp_path, lines, "short.pdf"))
+    assert [e["n"] for e in entries] == list(range(1, 58))
+    assert entries[54]["text"].endswith("Title number 55. PNAS 116, 1-10.")
+    assert entries[56]["text"].startswith("Smith, J. & Jones, K. (2019). "
+                                          "Title number 57")
+
+
+def test_doi_tails_that_differ_only_in_digits_survive_page_breaks(tmp_path):
+    """Entries 14 and 28 break across a page, leaving a DOI-only line at
+    the top of the next page. Same-family DOIs must not be mistaken for
+    a repeated running header."""
+    lines = ["References"]
+    for n in range(1, 31):
+        lines.append("%d. Smith, J. & Jones, K. (2019). Title number %d. "
+                     "Proc. Natl. Acad. Sci." % (n, n))
+        lines.append("https://doi.org/10.1073/pnas.19123451%02d" % n)
+    entries = R.parse_bibliography(
+        _make_numbered_lines(tmp_path, lines, "tails.pdf"))
+    assert [e["n"] for e in entries] == list(range(1, 31))
+    assert [e["n"] for e in entries if not e["doi"]] == []
+    assert entries[13]["doi"] == "10.1073/pnas.1912345114"
+    assert entries[27]["doi"] == "10.1073/pnas.1912345128"

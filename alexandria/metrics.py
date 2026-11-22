@@ -2518,8 +2518,10 @@ def retracted_dois(dois):
     caller's own spellings (after `_normalize_doi`), so `doi in
     retracted_dois(dois)` holds whatever case the caller used. DOIs
     are case-insensitive; matching is on the lower-cased form.
-    Queries in batches of 50. Raises `LookupFailed` when a batch
-    cannot be fetched."""
+    Queries in batches of 50 DOIs, asking for up to 200 works each (one
+    DOI can have more than one work in OpenAlex, and a page cut short
+    would drop a retraction silently). Raises `LookupFailed` when a
+    batch cannot be fetched."""
     spellings = {}  # lower-cased DOI -> caller spellings
     for d in dois:
         n = _normalize_doi(d)
@@ -2531,7 +2533,7 @@ def retracted_dois(dois):
         batch = wanted[i:i + 50]
         url = ("https://api.openalex.org/works?filter=doi:"
                + "|".join(urllib.parse.quote(d, safe="/") for d in batch)
-               + "&select=doi,is_retracted&per-page=50")
+               + "&select=doi,is_retracted&per-page=200")
         if OPENALEX_MAILTO:
             url += "&mailto=" + urllib.parse.quote(OPENALEX_MAILTO)
         with strict_lookups():

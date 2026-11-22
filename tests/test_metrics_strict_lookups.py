@@ -218,6 +218,15 @@ def test_retracted_dois_batches_of_50(capture_urls):
     assert len(capture_urls) == 3
 
 
+def test_retracted_dois_asks_for_200_works_per_batch_of_50(capture_urls):
+    """OpenAlex can hold two works for one DOI: a page of 50 for 50 DOIs
+    could drop one, and with it a retraction."""
+    M.retracted_dois(["10.1/a%d" % i for i in range(50)])
+    assert len(capture_urls) == 1
+    assert "per-page=200" in capture_urls[0]
+    assert capture_urls[0].count("10.1/a") == 50
+
+
 def test_retracted_dois_empty_sends_nothing(capture_urls):
     assert M.retracted_dois([]) == set()
     assert capture_urls == []

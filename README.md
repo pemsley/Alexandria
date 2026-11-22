@@ -286,6 +286,59 @@ printed reference list where they do not.
 Select text to highlight it and attach a comment; highlights are
 saved in the sidecar and listed in the sidebar.
 
+### Checking a manuscript's references
+
+Before writing a referee report it is worth knowing which references
+are wrong. Alexandria can look for three kinds: a reference whose DOI
+is real but belongs to a different paper, a reference that matches
+nothing in Crossref or OpenAlex, and a cited paper that has been
+retracted.
+
+Choose **Open PDF Without Importing…** from the hamburger menu and
+pick the manuscript; it opens in the viewer. Press **Check
+references** in the viewer's toolbar and a pane fills in under the
+page, one row per reference. The button is there for papers already
+in the library as well.
+
+Each row carries one of these verdicts:
+
+- **EXACT** — the reference matches a record.
+- **LOOSE MATCH** — it matches a record, with differences that the row
+  spells out. Loose matches are shown by default so they can be
+  glanced over; the filter at the top of the pane offers
+  "Problems", "Problems and loose matches" and "All".
+- **DOI ELSEWHERE** — the DOI given resolves to a different paper
+  from the one cited.
+- **DOI NOT FOUND** — the DOI given is not registered.
+- **NOT FOUND** — no matching record in Crossref or OpenAlex.
+- **DETAILS DIFFER** — the paper was found, but, for example, the
+  year printed is not the record's.
+- **RETRACTED** — the paper has a retraction notice.
+- **COULD NOT CHECK** — a lookup failed, so nothing is claimed either
+  way.
+- **NOT CHECKED** — not a journal article, or registered outside
+  Crossref.
+
+Click a row to jump to that reference on the page. Expanding it shows
+what the DOI really resolves to, the sentences that cite the
+reference, and the abstract. **Copy report** puts plain text on the
+clipboard for pasting into the referee report; loose matches are
+counted in it but not listed.
+
+The manuscript is not imported: no sidecar, thumbnail or index entry
+is made for it, and the results are not saved anywhere. The only
+things sent out are reference strings and DOIs, to Crossref and
+OpenAlex, and bare DOIs to doi.org. No AI model is involved.
+
+A loose match or a NOT FOUND is a prompt to look, not a finding:
+reference lists are parsed from PDF text and the parse can be wrong,
+and the databases are incomplete. References that are not journal
+articles are not checked. If OpenAlex is over its quota, retraction
+status comes from Crossref only, and the pane and the report say so.
+
+The same check runs from a terminal: `python3 check_refs.py
+manuscript.pdf`.
+
 ### Cards
 
 The chips along a card's title tell you about the paper at a glance:

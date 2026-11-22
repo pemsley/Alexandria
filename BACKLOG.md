@@ -346,6 +346,12 @@ Pending features, roughly grouped. Newest at the top of each section.
   never tell you about your own library. This entry is the half that
   can.
 
+  **The reference check should use this table too.** The reference
+  check (`alexandria/ref_check.py`) currently decides "retracted" from
+  OpenAlex `is_retracted` and Crossref `updated-by`. Once the local
+  Retraction Watch table exists it should consult it first, which
+  also removes the dependence on OpenAlex quota for that verdict.
+
 ## First outside users
 
 Filed 2026-09-22, when the Flathub submission
@@ -1769,6 +1775,24 @@ stops working the moment it is false.
       ~30 refs and a top-50 citer filter, that's ~80 calls,
       well-cached. No new APIs needed; `metrics.fetch_references`
       and `metrics.fetch_cited_by` already exist.
+
+- **Reference check: left out on purpose.** The check of a
+  manuscript's references (viewer "Check references",
+  `alexandria/ref_check.py`, `check_refs.py`) shipped without three
+  things.
+
+    - **A Claude / MCP-facing wrapper.** Deferred because journal
+      policies on AI tools and on material under review are the
+      maintainer's decision, and that decision has not been made.
+      Until it is, the check runs no model and nothing about it is
+      exposed to one.
+    - **Volume and pages.** A reference that prints a title is
+      matched on title, authors and year; its volume and page numbers
+      are not compared with the record. Comparing them would catch a
+      right-looking reference whose citation details are wrong.
+    - **`.bib` input.** Only a PDF's printed reference list is read.
+      A `.bib` file has the entries already split into fields, so it
+      would be the easy case.
 
 ## Discovery
 - **DONE 2026-09-06** — both halves exist: the parser is

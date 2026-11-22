@@ -6,8 +6,11 @@ parsing helpers and the DOI-finding chain the viewer's citation popover
 uses.
 """
 
+import concurrent.futures
+import dataclasses
 import functools
 import re
+import threading
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Callable
@@ -870,8 +873,8 @@ def check_entry(entry, lookups):
     doi-not-found unless a search finds the same paper under a DOI the
     printed one is the start of (cut short in print or extraction:
     ok-loose). With no printed DOI, a journal article is searched for
-    and the hit compared the same way; no hit, or a hit that is
-    another paper, is not-found. An entry that prints nothing but its
+    and the hit compared the same way; not-found needs a
+    complete search in which every hit, if any, was another paper. An entry that prints nothing but its
     DOI, or has no DOI and is not a journal article, is not-checked. A
     retracted, withdrawn or concern-flagged match becomes retracted.
 
@@ -1001,9 +1004,19 @@ def _search(entry, text, lookups, judged=(), wanted=None):
                         out.paper = hit
                         return out
                     out.closest = out.closest or hit
-        if not strategy or strategy == after:
-            return out   # nothing to resume after
+        if not strategy or not _later(strategy, after):
+            return out   # nothing to resume after; also stops a faulty find
         after = strategy
+
+
+def _later(strategy, after):
+    """True when `strategy` comes strictly after `after` in the chain
+    (anything does when `after` is None)."""
+    if after is None:
+        return True
+    if strategy not in _STRATEGIES or after not in _STRATEGIES:
+        return strategy != after
+    return _STRATEGIES.index(strategy) > _STRATEGIES.index(after)
 
 
 def _intended(entry, text, printed, record, lookups):
@@ -1151,3 +1164,275 @@ def _doi_extends(found, printed):
     found, printed = metrics._normalize_doi(found), metrics._normalize_doi(printed)
     return bool(found and printed) and len(found) > len(printed) \
         and found.lower().startswith(printed.lower())
+
+
+# --- The whole list ------------------------------------------------------
+
+STOPPED_REASON = "Not checked: the check was stopped."
+_UNEXPECTED_REASON = ("An unexpected error stopped the check of this "
+                      "reference, so it could not be checked.")
+# Verdicts a retraction found later turns into `retracted`; the rest
+# (doi-elsewhere) keep theirs and gain the retraction.
+_UPGRADED_BY_RETRACTION = ("ok-exact", "ok-loose", "details-differ")
+
+
+@dataclass
+class CheckRun:
+    results: list               # RefResult, in entry order
+    retraction_complete: bool   # False when the OpenAlex batch failed (Crossref only)
+
+
+class _Memo:
+    """`lookups` with record, find and registered answered once per
+    argument for the life of one run, safe to call from many threads. A
+    raised `LookupFailed` is remembered too, so within the run the same
+    failure is re-raised; a new run starts with an empty memo and asks
+    again."""
+
+    def __init__(self, lookups):
+        self._lookups = lookups
+        self._guard = threading.Lock()
+        self._slots = {}
+
+    def _once(self, key, ask):
+        with self._guard:
+            slot = self._slots.setdefault(key, [threading.Lock(), None])
+        with slot[0]:   # a second thread wanting the same key waits for the first
+            if slot[1] is None:
+                try:
+                    slot[1] = ("ok", ask())
+                except metrics.LookupFailed as e:
+                    slot[1] = ("failed", e)
+        kind, value = slot[1]
+        if kind == "failed":
+            raise value
+        return value
+
+    def lookups(self):
+        lk = self._lookups   # the attributes are read at call time
+        return Lookups(
+            record=lambda doi: self._once(
+                ("record", doi), lambda: lk.record(doi)),
+            find=lambda entry, after=None: self._once(
+                ("find", entry.get("text"), after),
+                lambda: lk.find(entry, after=after)),
+            registered=lambda doi: self._once(
+                ("registered", doi), lambda: lk.registered(doi)),
+            retracted=lk.retracted, abstract=lk.abstract)
+
+
+def check_entries(entries, lookups, on_result=None, should_stop=lambda: False,
+                  workers=4):
+    """Check every entry (`check_entry`) on a thread pool, then ask
+    OpenAlex once which of the DOIs found are retracted. `on_result`
+    is called from a worker thread as each entry finishes, and again
+    for each one the batch pass changes. Results are in entry order.
+    One entry's failure, of any kind, makes that entry unchecked and
+    nothing else. When `should_stop()` turns true, entries not yet
+    started get an unchecked result (no `on_result`) and the batch
+    pass is skipped. Prints nothing."""
+    entries = list(entries)
+    memoised = _Memo(lookups).lookups()
+    results = [None] * len(entries)
+
+    def notify(result):
+        if on_result is not None:
+            try:
+                on_result(result)
+            except Exception:
+                pass   # a display callback must not end the run
+
+    def work(i):
+        if should_stop():
+            return
+        try:
+            result = check_entry(entries[i], memoised)
+        except Exception:
+            result = RefResult(entries[i], "unchecked",
+                               reason=_UNEXPECTED_REASON)
+        results[i] = result
+        notify(result)
+
+    with concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(1, workers)) as pool:
+        list(pool.map(work, range(len(entries))))
+    stopped = should_stop()
+    for i, entry in enumerate(entries):
+        if results[i] is None:
+            results[i] = RefResult(entry, "unchecked", reason=STOPPED_REASON)
+    run = CheckRun(results, True)
+    if not stopped:
+        _retraction_pass(run, lookups, notify)
+    return run
+
+
+def _doi_key(doi):
+    return ((metrics._normalize_doi(doi) or doi or "").lower())
+
+
+def _retraction_pass(run, lookups, notify):
+    """One batch call for every identified DOI; results whose record
+    (or intended record) is in the answer get the retraction."""
+    asked = {}
+    for r in run.results:
+        if r.retraction:
+            continue
+        for rec in (r.record, r.intended):
+            if rec and rec.get("doi"):
+                asked.setdefault(_doi_key(rec["doi"]), rec["doi"])
+    if not asked:
+        return
+    try:
+        flagged = {_doi_key(d) for d in lookups.retracted(list(asked.values()))}
+    except Exception:   # LookupFailed, or anything the batch raised
+        run.retraction_complete = False
+        return
+    for i, r in enumerate(run.results):
+        if r.retraction:
+            continue
+        if r.verdict in _UPGRADED_BY_RETRACTION:
+            candidates = [("record", r.record)]
+        elif r.verdict == "doi-elsewhere":
+            candidates = [("intended", r.intended), ("record", r.record)]
+        else:
+            continue
+        of = next((of for of, rec in candidates
+                   if rec and rec.get("doi") and _doi_key(rec["doi"]) in flagged),
+                  None)
+        if of is None:
+            continue
+        retraction = {"label": "Retracted", "year": None, "doi": None,
+                      "type": None, "of": of}
+        changes = {"retraction": retraction}
+        if r.verdict in _UPGRADED_BY_RETRACTION:
+            changes.update(verdict="retracted",
+                           reason="The cited paper was retracted.")
+        run.results[i] = dataclasses.replace(r, **changes)
+        notify(run.results[i])
+
+
+def counts(results):
+    """verdict -> number of results, every verdict present."""
+    out = dict.fromkeys(VERDICTS, 0)
+    for r in results:
+        out[r.verdict] += 1
+    return out
+
+
+# --- The report ------------------------------------------------------------
+
+_TITLE_CHARS = 60
+
+
+def _short(title):
+    title = " ".join((title or "").split())
+    return title[:_TITLE_CHARS] + "..." if len(title) > _TITLE_CHARS else title
+
+
+def _surname(name):
+    return (name or "").split()[-1] if (name or "").split() else ""
+
+
+def _describe(record, with_title=True):
+    """'Jones et al. (2021), "A survey of ..."', whatever the record has."""
+    authors = [a for a in (record.get("authors") or []) if a]
+    if not authors and record.get("first_author"):
+        authors = [record["first_author"]]
+    names = [_surname(a) for a in authors]
+    if len(names) > 2:
+        who = names[0] + " et al."
+    else:
+        who = " and ".join(names)
+    if record.get("year"):
+        who = "{} ({})".format(who, record["year"]) if who else \
+            "({})".format(record["year"])
+    title = _short(record.get("title")) if with_title else ""
+    return ", ".join(p for p in (who, '"{}"'.format(title) if title else "")
+                     if p) or "an unnamed record"
+
+
+def _retraction_line(r):
+    ret = r.retraction
+    rec = r.intended if ret.get("of") == "intended" and r.intended else r.record
+    who = _describe(rec, with_title=False) if rec else "The cited paper"
+    year, notice = ret.get("year"), ret.get("doi")
+    if ret.get("type") == _CONCERN:
+        detail = "; ".join(p for p in (str(year) if year else "",
+                                       "notice: " + notice if notice else "")
+                           if p)
+        return "{} has an expression of concern{}.".format(
+            who, " ({})".format(detail) if detail else "")
+    word = _WITHDRAWN.get(ret.get("type") or "retraction", "was retracted")
+    return "{} {}{}{}.".format(who, word,
+                               " in {}".format(year) if year else "",
+                               " (notice: {})".format(notice) if notice else "")
+
+
+def _problem_line(r):
+    printed = (r.entry.get("doi") or "").strip()
+    if r.verdict == "retracted":
+        return _retraction_line(r)
+    if r.verdict == "doi-elsewhere":
+        line = ("The DOI given ({}) resolves to {}, not to the paper cited."
+                .format(printed, _describe(r.record or {})))
+        if r.intended and r.intended.get("doi"):
+            line += " The cited paper appears to be {}.".format(
+                r.intended["doi"])
+        return line
+    if r.verdict == "doi-not-found":
+        return "The DOI given ({}) is not registered.".format(printed)
+    if r.verdict == "details-differ":
+        years, rec_year = [], (r.record or {}).get("year")
+        for d in r.differences:
+            m = re.match(r"year printed (\d+), record (\d+)", d)
+            if m:
+                years.append(m.group(1))
+                rec_year = m.group(2)
+        doi = (r.record or {}).get("doi")
+        return "The year given does not match the record ({}record: {}{}).".format(
+            "{}; ".format(", ".join(years)) if years else "",
+            rec_year or "no year", ", " + doi if doi else "")
+    return "No matching record was found in Crossref or OpenAlex."
+
+
+def _numbers(results):
+    return ", ".join("[{}]".format(r.entry.get("n")) for r in results)
+
+
+def format_report(run):
+    """Plain text for pasting into a review: the findings, then what
+    could not be checked. Loose and exact matches are not listed; the
+    manuscript's file name is never in it."""
+    results = run.results
+    c = counts(results)
+    problems = [r for r in results if is_problem(r)]
+    n = len(results)
+    head = "Reference check ({} reference{}; {} need{} attention".format(
+        n, "" if n == 1 else "s", len(problems),
+        "s" if len(problems) == 1 else "")
+    if c["ok-loose"]:
+        head += "; {} loose match{} not listed".format(
+            c["ok-loose"], "" if c["ok-loose"] == 1 else "es")
+    lines = [head + ")", ""]
+    if not problems:
+        lines.append("No problems found.")
+    lines += ["[{}] {}".format(r.entry.get("n"), _problem_line(r))
+              for r in problems]
+    failed = [r for r in results
+              if r.verdict == "unchecked" and r.reason != STOPPED_REASON]
+    stopped = [r for r in results if r.reason == STOPPED_REASON]
+    skipped = [r for r in results if r.verdict == "not-checked"]
+    extra = []
+    if failed:
+        extra.append("Could not be checked (lookup failed): " + _numbers(failed))
+    if stopped:
+        extra.append("Not checked (the check was stopped): " + _numbers(stopped))
+    if skipped:
+        extra.append("Not checked (not a journal article, or registered "
+                     "outside Crossref): " + _numbers(skipped))
+    if not run.retraction_complete:
+        extra.append("Retraction status was checked against Crossref only; "
+                     "OpenAlex was unavailable.")
+    if extra:
+        lines += [""] + extra
+    return "\n".join(lines)

@@ -71,3 +71,9 @@ def res(verdict, n=1, **fields):
     """A RefResult built directly, for tests of what consumes results."""
     fields.setdefault("entry", {"n": n, "text": NUMBERED, "doi": None})
     return RefResult(verdict=verdict, **fields)
+
+
+# Shared entries: one with the printed DOI of test_ref_check_match.REC, one
+# without; both print the same reference.
+E_DOI = {"n": 1, "text": NUMBERED, "doi": "10.1038/s41586-021-03819-2"}
+E_NODOI = {"n": 2, "text": NUMBERED, "doi": None}

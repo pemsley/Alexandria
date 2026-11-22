@@ -181,9 +181,10 @@ _STOP = frozenset("""
     does being here""".split())
 _BIBLIO = frozenset("""
     vol volume pages page issue number part suppl supplement press epub
-    ahead print published online article eds edition editor editors others
+    ahead print published publication online article eds edition editor
+    editors others
     preprint submitted accepted preparation unpublished erratum corrigendum
-    pubmed pmid pmcid medline crossref google scholar
+    pubmed pmid pmcid medline crossref google scholar ecollection
     january february march april june july august sept september october
     november december""".split())
 _DIGITS_RE = re.compile(r"[0-9]+")
@@ -196,6 +197,19 @@ _SOMETHING_ELSE = 3
 # When the record's title is found: this many entry words the record
 # does not explain at all stop it being exact.
 _EXTRA_WORDS = 2
+# When the record's title is neither found nor close: this many
+# lowercase-initial content words, as printed, are a printed title
+# whatever the record explains. Titles are sentence-case prose; author
+# lists and journal abbreviations are capitalised.
+_PROSE_WORDS = 2
+_NOT_PROSE = _STOP | _BIBLIO | frozenset(
+    "van der den von de del della di du la le ter ten und and et al".split())
+# ä/ö/ü transliterated the German way, for the surname test.
+_UMLAUT_E = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue",
+                           "Ä": "Ae", "Ö": "Oe", "Ü": "Ue"})
+# A journal's section letter: "Section A", "Physical Review B",
+# "Proceedings of the Royal Society B: Biological Sciences".
+_SECTION_LETTER_RE = re.compile(r"(?<![\w.'’-])([A-Z])(?![\w'’-])")
 
 _AGREE, _NEAR, _OFF, _NONE = "agree", "near", "off", "none"
 _ABSENT, _UNPRINTED, _DISAGREE = "record lacks it", "not printed", "disagree"
@@ -225,6 +239,48 @@ def _tokens(text):
     text = str(text or "")
     return (set(_norm(text).split())
             | set(_norm(re.sub(r"[-‐‑]", "", text)).split()))
+
+
+def _umlaut_e(text):
+    return unicodedata.normalize("NFC", text or "").translate(_UMLAUT_E)
+
+
+def _name_tokens(name):
+    """Comparison words of an author's name under both umlaut
+    transliterations: "Müller" and "Mueller" both give muller and mueller."""
+    words = _tokens(name) | _tokens(_umlaut_e(name))
+    return words | {re.sub(r"([aou])e", r"\1", w) for w in words}
+
+
+def _prose_words(text):
+    """Lowercase-initial content words of four letters or more, as
+    printed (links already stripped)."""
+    text = re.sub(r"<[^>]*>", " ", unicodedata.normalize("NFC", text))
+    return [w for w in re.findall(r"[^\W_]+", text)
+            if len(w) >= 4 and w.isalpha() and w[0].islower()
+            and w.lower() not in _NOT_PROSE]
+
+
+def _section_mismatch(text, volume, journal):
+    """A section letter printed on the volume ("C71", "D 66") that the
+    record's journal contradicts, as a reason; None when they agree, no
+    letter is printed, or the journal names no section."""
+    sections = set(_SECTION_LETTER_RE.findall(str(journal or "")))
+    if volume is None or not sections:
+        return None
+    printed = set(re.findall(
+        r"(?<![A-Za-z0-9])([A-Z])[ \u00a0]?0*{}(?![0-9])".format(volume), text))
+    wrong = sorted(printed - sections)
+    if not wrong:
+        return None
+    return "journal section {} printed, record is section {}".format(
+        " and ".join(wrong), " or ".join(sorted(sections)))
+
+
+def _agree_text(names):
+    if len(names) == 1:
+        return names[0] + " agrees"
+    return "{} and {} agree".format(", ".join(names[:-1]), names[-1])
 
 
 def _record_surname(first_author):
@@ -328,11 +384,14 @@ def same_paper(entry_text, record, printed_doi=None, found_by_search=False):
     The entry is never parsed into fields. The record's first-author
     surname must be printed. The record's title is then found as a
     phrase (exact), mostly found (partial), or absent; when absent,
-    the words the record cannot explain decide whether something else
-    is printed where a title would be, or no title is printed at all.
-    An entry with no title is matched on volume and first page; volume
-    and pages are not compared when a title is found (formats differ
-    too much between sources)."""
+    something else is printed where a title would be if the entry has
+    lowercase prose, or enough words the record cannot explain, and
+    otherwise no title is printed at all. A different title is loose
+    when nothing printed disagrees and volume or page agrees. An entry
+    with no title is matched on volume, first page and any journal
+    section letter on the volume ("C71"); volume and pages are not
+    compared when the title is found (formats differ too much between
+    sources)."""
     record = record or {}
     text = _LINK_RE.sub(" ", entry_text or "")
     variants = [_norm(text), _norm(text, join_hyphens=False)]
@@ -348,12 +407,15 @@ def same_paper(entry_text, record, printed_doi=None, found_by_search=False):
                        or (authors[0] if authors else "")).strip()
     surname_raw = _record_surname(first_author)
     surname = _norm(surname_raw)
+    surnames = {surname, _norm(_umlaut_e(surname_raw))}
+    text_e = _umlaut_e(text)
+    haystacks = variants + [_norm(text_e), _norm(text_e, join_hyphens=False)]
     surname_checked = False
     if not surname:
         diffs.append("record lists no authors")
     elif _ORG_RE.search(_norm(first_author)):
         diffs.append("organisation as author")
-    elif not any(_contains_phrase(v, surname) for v in variants):
+    elif not any(_contains_phrase(v, s) for v in haystacks for s in surnames):
         return no("surname {} not printed".format(surname_raw))
     else:
         surname_checked = True
@@ -361,7 +423,7 @@ def same_paper(entry_text, record, printed_doi=None, found_by_search=False):
     # 2. Title evidence.
     known = {"et", "al"}
     for name in authors + [first_author]:
-        known |= _tokens(name)
+        known |= _name_tokens(name)
     journal_words = _norm(record.get("journal")).split()
     rec_title = str(record.get("title") or "").strip()
     title_n = _norm(rec_title)
@@ -388,7 +450,8 @@ def same_paper(entry_text, record, printed_doi=None, found_by_search=False):
         left = min((_unexplained(v, known, journal_words) for v in variants),
                    key=len)
         title_hits = [w for w in left if w in title_known]
-        title = "different" if len(left) >= _SOMETHING_ELSE else _NONE
+        title = ("different" if len(left) >= _SOMETHING_ELSE
+                 or len(_prose_words(text)) >= _PROSE_WORDS else _NONE)
 
     # 3. Number evidence.
     runs = _DIGITS_RE.findall(text)
@@ -426,6 +489,9 @@ def same_paper(entry_text, record, printed_doi=None, found_by_search=False):
     printed_all = set(printed).union(*(v.split() for v in variants))
     v_state = _number_state(volume, printed_all, unexplained_numbers)
     p_state = _number_state(page, printed_all, unexplained_numbers)
+    section_wrong = _section_mismatch(text, volume, record.get("journal"))
+    if section_wrong:
+        v_state = _DISAGREE
 
     # 4. Decision.
     if title == "exact":
@@ -439,23 +505,34 @@ def same_paper(entry_text, record, printed_doi=None, found_by_search=False):
                      else "title: {} of {} words match".format(
                          found, len(title_words)))
     elif title == "different":
-        if v_state == p_state == _AGREE and year in (_AGREE, _NEAR):
-            diffs.append(
-                "title differs from record ({} of {} words match); {} agree"
-                .format(title_words_found(), len(title_words),
-                        "year, volume and page" if year == _AGREE
-                        else "volume and page"))
-        else:
+        # Loose when nothing printed disagrees and volume or page agrees.
+        if (_DISAGREE in (v_state, p_state) or year not in (_AGREE, _NEAR)
+                or _AGREE not in (v_state, p_state)):
             return no("title not found in entry")
+        found = title_words_found()
+        agreed = [n for n, ok in (("year", year == _AGREE),
+                                  ("volume", v_state == _AGREE),
+                                  ("page", p_state == _AGREE)) if ok]
+        diffs.append("{}; {}".format(
+            "title differs from record ({} of {} words match)".format(
+                found, len(title_words)) if found
+            else "record title not found among the printed words",
+            _agree_text(agreed)))
+        diffs.extend(_unprinted_text(n, st) for n, st in
+                     (("volume", v_state), ("page", p_state)) if st != _AGREE)
     else:
         if title_hits:
             diffs.append("title: {} of {} words match".format(
                 title_words_found(), len(title_words)))
-        wrong = [w for w, s in (("volume {}".format(volume), v_state),
+        wrong = [w for w, s in (("volume {}".format(volume),
+                                 v_state if not section_wrong else None),
                                 ("page {}".format(page), p_state))
                  if s == _DISAGREE]
+        reasons = [section_wrong] if section_wrong else []
         if wrong:
-            return no(" and ".join(wrong) + " not among the numbers printed")
+            reasons.append(" and ".join(wrong) + " not among the numbers printed")
+        if reasons:
+            return Match(differences=reasons)
         if v_state == p_state == _AGREE:
             if found_by_search and not title_hits:
                 diffs.append("no title printed; matched on surname, year, "

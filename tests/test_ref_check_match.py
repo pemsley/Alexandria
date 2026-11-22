@@ -199,7 +199,7 @@ def test_unknown_shape_unmatched_title_is_loose_with_numbers():
     text = "Jumper J, Evans R. Something else entirely here. Nature. 2021;596:583-9."
     m = _same(text)
     assert m.same and not m.exact
-    assert ("title differs from record (0 of 6 words match); "
+    assert ("record title not found among the printed words; "
             "year, volume and page agree") in m.differences
     other = _same(text.replace("596:583-9", "601:12-20"))
     assert not other.same and other.differences
@@ -519,3 +519,118 @@ def test_article_number_as_page():
 def test_numbers_the_record_explains(text, rec, expected):
     m = _same(text, rec)
     assert m.same and m.differences == expected
+
+
+# --- fix round 3: controller ruling round 3 ---------------------------------
+
+CASP14 = dict(title="Applying and improving AlphaFold at CASP14", year=2021,
+              authors=["John Jumper", "Richard Evans", "Alexander Pritzel",
+                       "Tim Green"], first_author="John Jumper",
+              journal="Proteins: Structure, Function, and Bioinformatics",
+              volume="89", issue="12", pages="1711-1721")
+KRAUS = dict(title="Cryo-EM structures of a lipid flippase in four conformations",
+             year=2018, authors=["Lena Kraus", "Martin Weber", "Sara Lindqvist"],
+             first_author="Lena Kraus",
+             journal="Nature Structural & Molecular Biology",
+             volume="25", issue="3", pages="230-238")
+KIM = dict(title="Regulation of iron uptake by a two-component system", year=2012,
+           authors=["Hyun Kim", "Laura Walsh"], first_author="Hyun Kim",
+           journal="Journal of Biological Chemistry", volume="287", issue="14",
+           pages="11021-11030")
+SIPPL = dict(title="Calculation of conformational ensembles from potentials "
+                   "of mean force", year=1990, authors=["Manfred J. Sippl"],
+             first_author="Manfred J. Sippl", journal="Journal of Molecular Biology",
+             volume="213", issue="4", pages="859-883")
+IMOD = dict(title="Computer visualization of three-dimensional image data "
+                  "using IMOD", year=1996,
+            authors=["James R. Kremer", "David N. Mastronarde", "J. Richard McIntosh"],
+            first_author="James R. Kremer", journal="Journal of Structural Biology",
+            volume="116", issue="1", pages="71-76")
+AF_ALL = dict(AF_FULL, authors=AF_FULL["authors"] + ["David Silver",
+                                                     "Andrew W. Senior"])
+DIFFERENT_TITLE = ("title differs from record",
+                   "record title not found among the printed words")
+
+
+@pytest.mark.parametrize("text,rec", [
+    ("Jumper, J. et al. Protein structure and function. Proteins 89, "
+     "1711–1721 (2021).", CASP14),
+    ("Jumper J, Evans R, Pritzel A, et al. Protein function prediction with "
+     "bioinformatics tools. Proteins. 2021;89(12):1711-1721.", CASP14),
+    ("Kraus, L. et al. Structural biology of molecular machines. Nat. Struct. "
+     "Mol. Biol. 25, 230–238 (2018).", KRAUS),
+    ("Kim, H. & Walsh, L. (2012). Biological chemistry of heme proteins. "
+     "J. Biol. Chem. 287, 11021–11030.", KIM),
+    ("Varadi, M. et al. Nucleic acid research tools. Nucleic Acids Res. 50, "
+     "D439–D444 (2022).", AFDB),
+    ("Sippl, M. J. Molecular biology of the gene. J. Mol. Biol. 213, 859–883 "
+     "(1990).", SIPPL),
+    ("Kremer, J. R., Mastronarde, D. N. & McIntosh, J. R. (1996). Structural "
+     "biology of spliceosomes. J. Struct. Biol. 116, 71–76.", IMOD),
+    ("Emsley, P. et al. (2010). Crystallographic structure refinement. "
+     "Acta Cryst. D66, 486–501.", COOT),
+    ("Jumper, J. et al. Silver, green and senior. Nature 596, 583–589 (2021).",
+     AF_ALL),
+])
+def test_title_of_words_the_record_explains_is_not_exact(text, rec):
+    # Ruling 1: two or more lowercase content words are a printed title,
+    # however well the record's journal and author names explain them.
+    m = _same(text, rec)
+    assert m.same and not m.exact
+    assert any(d.startswith(DIFFERENT_TITLE) for d in m.differences)
+
+
+def test_lowercase_journal_name_is_the_accepted_cost():
+    # Ruling 1's cost: a titleless entry printing its journal in lowercase
+    # reads as a printed title. Numbers agree, so it is loose, not accused.
+    rec = dict(title="A database of ribosomal RNA modifications", year=2022,
+               authors=["John Smith", "Kate Jones"], first_author="John Smith",
+               journal="Nucleic Acids Research", volume="50", pages="439-444")
+    m = _same("Smith J, Jones K. Nucleic acids research 2022;50:439-444.", rec)
+    assert m.same and not m.exact
+    assert m.differences == ["record title not found among the printed words; "
+                             "year, volume and page agree"]
+
+
+def test_different_title_with_record_lacking_page():
+    # Ruling 2: nothing disagrees and the volume agrees, so loose.
+    rec = dict(HUMPHREYS, pages=None)
+    m = _same("Humphreys, I. R. et al. Core eukaryotic complexes. Science 374 "
+              "(2021).", rec)
+    assert m.same and not m.exact
+    assert m.differences == ["title differs from record (3 of 6 words match); "
+                             "year and volume agree", "record has no page"]
+    m = _same("Humphreys, I. R. et al. Core eukaryotic complexes. Science 375 "
+              "(2021).", rec)
+    assert not m.same and m.differences == ["title not found in entry"]
+
+
+SHELXT = dict(title="SHELXT – Integrated space-group and crystal-structure "
+                    "determination", year=2015, authors=["George M. Sheldrick"],
+              first_author="George M. Sheldrick",
+              journal="Acta Crystallographica Section A Foundations and Advances",
+              volume="71", issue="1", pages="3-8")
+
+
+def test_journal_section_letter_must_agree():
+    # Ruling 3: SHELXL is Acta Cryst. C71, 3-8; SHELXT is A71, 3-8.
+    m = _same("Sheldrick, G. M. (2015). Acta Cryst. C71, 3–8.", SHELXT)
+    assert not m.same
+    assert m.differences == ["journal section C printed, record is section A"]
+    m = _same("Sheldrick, G. M. (2015). Acta Cryst. A71, 3–8.", SHELXT)
+    assert m.same and m.exact
+    m = _same("Sheldrick, G. M. (2015). Acta Cryst. A 71, 3–8.", SHELXT)
+    assert m.same and m.exact
+
+
+@pytest.mark.parametrize("printed,recorded", [
+    ("Mueller", "Jürgen Müller"),
+    ("Müller", "Jürgen Mueller"),
+    ("Müller", "Jürgen Mueller"),       # decomposed u + diaeresis
+    ("Schroeder", "Gunnar F. Schröder"),
+])
+def test_umlaut_transliteration_both_ways(printed, recorded):
+    # Ruling 4.
+    rec = dict(REC, first_author=recorded, authors=[recorded])
+    m = _same(NUMBERED.replace("Jumper", printed), rec)
+    assert m.same and m.exact

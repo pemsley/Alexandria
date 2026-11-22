@@ -62,6 +62,10 @@ _END_HEADER_RE = re.compile(
     r"^\s*(?:\d+[\.\)]?\s+)?(" + "|".join(_END_HEADERS) + r")\b",
     re.IGNORECASE)
 
+# Poppler y (points from the page top) above which a line at the top
+# of a page is taken for a running header.
+_HEADER_BAND_Y = 50.0
+
 # Running headers / footers that survive into the text stream and
 # would otherwise attach as continuation lines to the previous
 # bibliography entry. We drop these outright before walking entries.
@@ -119,14 +123,17 @@ def _open_doc(pdf_path):
     return Poppler.Document.new_from_gfile(gfile, None, None)
 
 
-def _page_lines(page):
+def _page_lines(page, numbered=None):
     """Return [(text, x1, y1, x2, y2), ...] for one page's visual
     lines. Coordinates are in PDF points with the origin at the top
     of the page (poppler-glib convention).
 
     Uses get_text_layout() so column-aware reading order can be
     reconstructed; falls back to positionless lines if the layout
-    array can't be aligned with get_text()."""
+    array can't be aligned with get_text().
+
+    A page with a column of margin line numbers appends True to
+    `numbered` (when given)."""
     text = page.get_text() or ""
     res = page.get_text_layout()
     if isinstance(res, tuple):
@@ -137,10 +144,12 @@ def _page_lines(page):
     if not ok or rects is None:
         return _fallback_lines(text)
     if len(rects) == len(text):
-        return _zip_into_lines(text, rects, split_on_newline=True)
+        return _zip_into_lines(text, rects, split_on_newline=True,
+                               numbered=numbered)
     no_nl = text.replace("\n", "")
     if len(rects) == len(no_nl):
-        return _zip_into_lines(no_nl, rects, split_on_newline=False)
+        return _zip_into_lines(no_nl, rects, split_on_newline=False,
+                               numbered=numbered)
     return _fallback_lines(text)
 
 
@@ -149,7 +158,7 @@ def _fallback_lines(text):
             for i, line in enumerate(text.splitlines())]
 
 
-def _zip_into_lines(text, rects, split_on_newline):
+def _zip_into_lines(text, rects, split_on_newline, numbered=None):
     """Group character/rect pairs into lines. When poppler emits
     explicit '\\n' characters we split on those; otherwise we split
     on a vertical jump in the y-coordinate.
@@ -163,26 +172,32 @@ def _zip_into_lines(text, rects, split_on_newline):
     spatially-distant entry — the PNAS bibliography hits this on
     the col-0-to-col-1 wrap."""
     BIG_Y_JUMP = 30.0  # bigger than normal line spacing (~8-15pt)
-    out = []
+    pending = []
     cur = []
     last_y = None
     for ch, r in zip(text, rects):
         if split_on_newline and ch == "\n":
-            _flush_line(cur, out)
+            pending.append(cur)
             cur = []
             last_y = None
             continue
         if last_y is not None:
             small_jump = abs(r.y1 - last_y) > 4.0
             if (not split_on_newline) and small_jump:
-                _flush_line(cur, out)
+                pending.append(cur)
                 cur = []
             elif split_on_newline and abs(r.y1 - last_y) > BIG_Y_JUMP:
-                _flush_line(cur, out)
+                pending.append(cur)
                 cur = []
         cur.append((ch, r))
         last_y = r.y1
-    _flush_line(cur, out)
+    pending.append(cur)
+    out = []
+    stripped = _strip_margin_numbers(pending)
+    if numbered is not None and sum(map(len, stripped)) < sum(map(len, pending)):
+        numbered.append(True)
+    for chars in stripped:
+        _flush_line(chars, out)
     return out
 
 
@@ -193,27 +208,63 @@ _ZERO_WIDTH = "".join(["​", "‌", "‍", "﻿", "­"])
 _ZERO_WIDTH_TRANS = str.maketrans("", "", _ZERO_WIDTH)
 
 
-# A bare 1-4 digit run followed by a gap this wide is a margin line
-# number (peer-review manuscripts), not text.
-_MARGIN_GAP = 20.0
+# Peer-review manuscripts carry a running line number in the margin
+# (LaTeX lineno, Word/LibreOffice line numbering). Poppler fuses it onto
+# the start of the line's text ("32References", "73[17] Smith"), or
+# leaves it as a line of its own on blank lines.
+_MARGIN_MIN_LINES = 3
+_MARGIN_MIN_SHARE = 0.6
 
 
-def _strip_margin_number(chars):
-    """Drop a leading line number that poppler fused onto the line's
-    text. Only a purely-numeric prefix followed by a wide horizontal
-    gap qualifies, so "12." markers and "[3]" labels are untouched."""
-    for n in range(1, min(5, len(chars))):
-        if not chars[n - 1][0].isdigit():
-            break
-        if chars[n][1].x1 - chars[n - 1][1].x2 > _MARGIN_GAP:
-            return chars[n:]
-    return chars
+def _leading_number(chars):
+    """Length of a leading 1-4 digit run that looks like a margin
+    number: the line is only that run, or the next glyph follows it
+    with no space character (a real "1 Introduction" has one)."""
+    n = 0
+    while (n < len(chars) and n < 5 and chars[n][0].isdigit()
+           and (n == 0 or chars[n][1].x1 - chars[n - 1][1].x2 < 2.0)):
+        n += 1
+    if n == 0 or n > 4:
+        return 0
+    if n == len(chars):
+        return n
+    nxt = chars[n]
+    if nxt[0].isspace() or nxt[0] in ".)]":
+        return 0
+    return n
+
+
+def _strip_margin_numbers(char_lines):
+    """Drop the running line numbers from one page's lines.
+
+    A margin number is a leading digit run (see `_leading_number`)
+    whose right edge, or left edge, is shared by most of the page's
+    lines: line numbers form a column down the page, while chance
+    digits at the start of a line (table rows, axis labels) do not."""
+    def edges(chars, n):
+        return (("x2", round(chars[n - 1][1].x2 * 2) / 2),
+                ("x1", round(chars[0][1].x1 * 2) / 2))
+
+    runs = [_leading_number(chars) for chars in char_lines]
+    votes = {}
+    for chars, n in zip(char_lines, runs):
+        if n:
+            for key in edges(chars, n):
+                votes[key] = votes.get(key, 0) + 1
+    need = max(_MARGIN_MIN_LINES, _MARGIN_MIN_SHARE * len(char_lines))
+    column = {k for k, c in votes.items() if c >= need}
+    out = []
+    for chars, n in zip(char_lines, runs):
+        if n and column.intersection(edges(chars, n)):
+            chars = chars[n:]
+        if chars:
+            out.append(chars)
+    return out
 
 
 def _flush_line(chars, out):
     if not chars:
         return
-    chars = _strip_margin_number(chars)
     line_text = "".join(ch for ch, _ in chars)
     line_text = line_text.translate(_ZERO_WIDTH_TRANS).rstrip()
     if not line_text.strip():
@@ -225,11 +276,12 @@ def _flush_line(chars, out):
     out.append((line_text, min(xs1), min(ys1), max(xs2), max(ys2)))
 
 
-def _doc_lines(doc):
-    """[(page_idx, text, x1, y1, x2, y2), ...] across all pages."""
+def _doc_lines(doc, numbered=None):
+    """[(page_idx, text, x1, y1, x2, y2), ...] across all pages.
+    `numbered`: see `_page_lines`."""
     out = []
     for pi in range(doc.get_n_pages()):
-        for line in _page_lines(doc.get_page(pi)):
+        for line in _page_lines(doc.get_page(pi), numbered):
             out.append((pi,) + line)
     return out
 
@@ -414,9 +466,11 @@ def parse_bibliography(pdf_path):
         doc = _open_doc(pdf_path)
     except Exception:
         return []
-    lines = _doc_lines(doc)
+    numbered = []
+    lines = _doc_lines(doc, numbered)
     if not lines:
         return []
+    manuscript = bool(numbered)
 
     # Find the bibliography header by spatial position. Two-column
     # journals often place "References" in column 1 with article
@@ -560,13 +614,40 @@ def parse_bibliography(pdf_path):
             prev = page_first_marker_y.get(pi)
             if prev is None or y1 < prev:
                 page_first_marker_y[pi] = y1
-    bib = [
-        rec for rec in bib
-        if _is_marker(rec)
-        or rec[0] not in page_first_marker_y
-        or rec[3] >= page_first_marker_y[rec[0]]
-    ]
+
+    def _shape(rec):
+        # a page number at either end does not make two headers differ
+        return rec[1].lower().strip("0123456789 \t")
+
+    def _above_first_marker(rec):
+        return (not _is_marker(rec)
+                and rec[0] in page_first_marker_y
+                and rec[3] < page_first_marker_y[rec[0]])
+
+    # In a line-numbered manuscript there is no running header, and
+    # the top line of a page is usually the tail of an entry that broke
+    # across the page. Only a line in the top margin, or the same line
+    # (page numbers aside) at the top of more than one page, is dropped.
+    pages_of_shape = {}
+    for rec in bib:
+        if _above_first_marker(rec):
+            pages_of_shape.setdefault(_shape(rec), set()).add(rec[0])
+
+    def _is_header(rec):
+        if not manuscript:
+            return True
+        return rec[3] < _HEADER_BAND_Y or len(pages_of_shape[_shape(rec)]) > 1
+
+    bib = [rec for rec in bib
+           if not (_above_first_marker(rec) and _is_header(rec))]
     bib = [rec for rec in bib if not _NOISE_RE.match(rec[1])]
+    # A bare number as the last line of a page is the page number.
+    page_last_y = {}
+    for rec in bib:
+        page_last_y[rec[0]] = max(page_last_y.get(rec[0], 0.0), rec[3])
+    bib = [rec for rec in bib
+           if not (re.fullmatch(r"\s*\d{1,4}\s*", rec[1])
+                   and rec[3] >= page_last_y[rec[0]])]
 
     # Walk markers and accumulate continuation lines. With reading
     # order correct, hanging-indent markers ("5." alone on a line)

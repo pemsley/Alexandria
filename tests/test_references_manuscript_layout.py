@@ -66,3 +66,51 @@ def test_margin_line_numbers_do_not_leak_into_entries(tmp_path):
     for e in R.parse_bibliography(pdf):
         assert not re.search(r"Title number \d+ \d+ of", e["text"])
         assert not re.search(r"of \d+ the paper", e["text"])
+
+
+# Typeset fixtures: sources (.tex / .fodt) sit next to the PDFs in
+# tests/data/manuscripts and regenerate them; 25 invented entries each,
+# DOIs 10.1000/test.N on the odd ones, every third entry wraps to 3+ lines.
+FIXTURES = os.path.join(HERE, "data", "manuscripts")
+
+
+def _entry_text(e):
+    return e["text"]
+
+
+def _check_typeset(name, surname):
+    entries = R.parse_bibliography(os.path.join(FIXTURES, name))
+    assert [e["n"] for e in entries] == list(range(1, 26))
+    for e in entries:
+        n = e["n"]
+        # Exactly the invented text: no margin number or page number
+        # anywhere, none glued onto the DOI.
+        assert re.search(
+            r"\(2019\)\. Title number %d of the invented paper on a "
+            r"subject of no consequence whatsoever\. " % n, e["text"])
+        assert re.search(
+            r"J\. Invented Res\. %d, %d.%d\.?( https://doi\.org/"
+            r"10\.1000/test\.%d)?$" % (n, 100 + n, 110 + n, n), e["text"]), \
+            e["text"]
+        assert e["doi"] == ("10.1000/test.%d" % n if n % 2 else None)
+    assert entries[2]["text"].startswith(surname(3))
+    return entries
+
+
+def test_latex_lineno_numbered_references():
+    _check_typeset("latex_numbered.pdf", lambda n: "Smith, J. and Jones")
+
+
+def test_latex_lineno_with_number_close_to_the_text():
+    """linenumbersep=6pt: the number sits under 20pt from the text, so
+    a gap threshold cannot tell it from a word space."""
+    _check_typeset("latex_numbered_tight.pdf", lambda n: "Smith, J. and Jones")
+
+
+def test_latex_lineno_author_year_references():
+    entries = _check_typeset("latex_authoryear.pdf", lambda n: "SurnameD, J.")
+    assert entries[0]["text"].startswith("SurnameB, J. & Jones, K.")
+
+
+def test_libreoffice_line_numbers_numbered_references():
+    _check_typeset("libreoffice_numbered.pdf", lambda n: "Smith, J. and Jones")

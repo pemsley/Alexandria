@@ -363,9 +363,10 @@ its DOI go to Crossref and OpenAlex, with your contact address and
 OpenAlex key if you have configured them, exactly as for any other
 lookup the app makes; doi.org receives bare DOIs only, with no
 contact address. The app stops reading the list at figure legends,
-tables and similar headings, and sends no DOI that does not have a
-DOI's shape, but a manuscript laid out in an unusual way can still put
-other text where the reference list should be. Nothing else from the
+tables and similar headings, and the check never sends a DOI it has
+read that does not have a DOI's shape, not even inside a reference's
+text; but a manuscript laid out in an unusual way can still put other
+text where the reference list should be. Nothing else from the
 manuscript (its file name, its title, the text outside what is read
 as the reference list) is sent. No AI model is involved.
 

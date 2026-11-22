@@ -353,7 +353,9 @@ class _Row(Gtk.ListBoxRow):
         return box
 
     def _fetch_abstract(self):
-        doi = (self.result.record or {}).get("doi") or self.entry.get("doi")
+        # The record's DOI only: the DOI printed in the entry may be one
+        # that could not be read, and is never sent anywhere.
+        doi = (self.result.record or {}).get("doi")
         if self._abstract_fetched or not doi:
             return
         self._abstract_fetched = True

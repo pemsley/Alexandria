@@ -975,7 +975,7 @@ def test_live_find_resumes_after_a_strategy(finders):
 # --- final review: what a printed DOI may send, and what it can be -------
 
 from alexandria.ref_check import (  # noqa: E402
-    CheckRun, RecordUnavailable, format_report)
+    CheckRun, RecordUnavailable, check_entries, format_report)
 
 # What the parser made of a DOI with figure legends glued on (C2).
 LEGEND_DOI = ("10.1000/test.25figurelegendsfigure1.overallstructureofthesecret"
@@ -1209,3 +1209,37 @@ def test_a_preprint_without_a_doi_is_searched():
     r = check_entry({"n": 1, "text": text, "doi": None}, f)
     assert [n for n, _ in f.calls] == ["find"]
     assert r.verdict == "not-found"
+
+
+# --- re-review: an unreadable DOI leaves no trace in any lookup ------------
+
+GLUED = ("10.1000/test.25figurelegendsfigure1.overallstructureofthesecret"
+         "complexdeterminedinthisconfidentialworkat2.1angstromresolution")
+
+
+@pytest.mark.parametrize("text,hit", [
+    # The reviewer's probe entry: the search finds nothing.
+    ("Smith, J. (2019). A title of some length here. J. Invented Res. 25, "
+     "125–135. https://doi.org/" + GLUED, None),
+    # The search finds the paper, so record and retraction batch run too.
+    (NUMBERED + " https://doi.org/" + GLUED, REC["doi"]),
+])
+def test_unreadable_doi_reaches_no_lookup_at_all(text, hit):
+    query = " ".join(text.split(" https://doi.org/")[0].split())
+    f = fake(records={REC["doi"]: REC},
+             finds={query: (hit, "crossref-biblio")} if hit else None)
+    run = check_entries([{"n": 25, "text": text, "doi": GLUED}], f)
+    assert [a["text"] for n, a in f.calls if n == "find"] == [query]
+    assert f.calls, "the entry was looked up"
+    for name, arg in f.calls:
+        assert "figurelegends" not in str(arg), name
+    if hit:
+        assert run.results[0].verdict == "ok-loose"
+        assert ("retracted", [REC["doi"]]) in f.calls
+
+
+def test_a_readable_doi_keeps_the_links_in_the_finder_text():
+    text = NUMBERED + " https://doi.org/10.1000/test.25"
+    f = fake(registered={"10.1000/test.25": False})
+    check_entry({"n": 25, "text": text, "doi": "10.1000/test.25"}, f)
+    assert [a["text"] for n, a in f.calls if n == "find"] == [text]

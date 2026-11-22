@@ -369,3 +369,31 @@ def test_check_again_is_off_while_a_check_runs():
     pane.set_busy(False)
     pane._again.emit("clicked")
     assert again == [1]
+
+
+def test_a_row_with_no_record_makes_no_abstract_call():
+    """Only a record's DOI is asked about, never the DOI printed in the
+    entry (which may be unreadable): no record, no call."""
+    _display()
+    from gi.repository import GLib
+    import time
+    asked = []
+
+    class Pane(_FakePane):
+        def abstract_for(self, doi):
+            asked.append(doi)
+            return "An abstract."
+
+    glued = ("10.1000/test.25figurelegendsfigure1.overallstructureofthe"
+             "secretcomplex")
+    for verdict in ("not-found", "doi-not-found", "unchecked", "not-checked"):
+        entry = dict(ENTRY, doi=glued)
+        row = _Row(Pane(), entry)
+        row.set_result(res(verdict, entry=entry, reason="x."))
+        row.toggle()
+    ctx = GLib.MainContext.default()
+    for _ in range(20):
+        while ctx.iteration(False):
+            pass
+        time.sleep(0.005)
+    assert asked == []

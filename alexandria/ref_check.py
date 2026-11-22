@@ -852,10 +852,16 @@ def _finder_text(text):
     return text[:_FINDER_MAX_CHARS]
 
 
-def _finder_entry(entry):
+def _finder_entry(entry, strip_links=False):
     """`entry` as the finders may see it: its text cut (`_finder_text`)
-    and no printed DOI."""
-    return dict(entry, text=_finder_text(entry.get("text") or ""), doi=None)
+    and no printed DOI. With `strip_links` (the printed DOI could not be
+    read) every link and DOI-like token is taken out of the text first,
+    as `same_paper` does before judging, so the unreadable DOI is not
+    sent inside the text either."""
+    text = entry.get("text") or ""
+    if strip_links:
+        text = " ".join(_LINK_RE.sub(" ", text).split())
+    return dict(entry, text=_finder_text(text), doi=None)
 
 
 # --- One entry to one verdict -------------------------------------------
@@ -1070,7 +1076,8 @@ def _check(entry, lookups):
             "Not a journal article, so outside what Crossref and OpenAlex "
             "cover."))
     else:
-        result = _check_by_search(entry, text, lookups, extra)
+        result = _check_by_search(entry, text, lookups, extra,
+                                  strip_links=bool(printed))
     if printed:
         # Never sent anywhere: checked as if no DOI were printed.
         result.reason += (" The printed DOI could not be read reliably, so "
@@ -1154,7 +1161,7 @@ class _Search:
     incomplete: bool = False        # a lookup failed along the way
 
 
-def _search(entry, text, lookups, judged=(), wanted=None):
+def _search(entry, text, lookups, judged=(), wanted=None, strip_links=False):
     """Walk the finder chain until a hit is the paper printed or the
     chain is used up. A finder's first hit is weak evidence, so a hit
     that is another paper (or cannot be read) does not end the search:
@@ -1165,7 +1172,7 @@ def _search(entry, text, lookups, judged=(), wanted=None):
     the walk goes on."""
     out = _Search()
     seen = {d.lower() for d in map(metrics._normalize_doi, judged) if d}
-    query = _finder_entry(entry)
+    query = _finder_entry(entry, strip_links)
     after = None
     while True:
         try:
@@ -1260,14 +1267,15 @@ def _completed_doi(entry, text, printed, lookups):
     return None
 
 
-def _check_by_search(entry, text, lookups, extra=()):
+def _check_by_search(entry, text, lookups, extra=(), strip_links=False):
     """The verdict for an entry with no printed DOI (or one that could
-    not be read: `extra` then names that). A hit that is the paper is
+    not be read: `extra` then names that, and `strip_links` keeps it out
+    of the text the finders send). A hit that is the paper is
     used whether or not the search was complete. not-found only when
     every strategy completed; the first hit that was another paper is
     then the closest record. Otherwise unchecked, since a failed
     strategy or an unreadable record may have been the paper."""
-    found = _search(entry, text, lookups)
+    found = _search(entry, text, lookups, strip_links=strip_links)
     if found.paper:
         hit = found.paper
         return _matched(entry, hit.record, hit.match, hit.strategy,

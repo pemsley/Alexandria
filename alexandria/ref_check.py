@@ -185,8 +185,15 @@ _BIBLIO = frozenset("""
     editors others
     preprint submitted accepted preparation unpublished erratum corrigendum
     pubmed pmid pmcid medline crossref google scholar ecollection
+    manuscript forthcoming review under posted private communication
+    personal biorxiv arxiv chemrxiv medrxiv
     january february march april june july august sept september october
     november december""".split())
+_NAME_PARTICLES = frozenset("""
+    van der den von de del della di du la le ter ten und and et al
+    binti bint dela delos delle degli dalla""".split())
+# Words that are evidence of nothing: not of a title, not unexplained.
+_NOT_EVIDENCE = _STOP | _BIBLIO | _NAME_PARTICLES
 _DIGITS_RE = re.compile(r"[0-9]+")
 # When the record's title is neither found nor close: this many entry
 # words that the record's authors, journal and bibliographic words do
@@ -202,14 +209,21 @@ _EXTRA_WORDS = 2
 # whatever the record explains. Titles are sentence-case prose; author
 # lists and journal abbreviations are capitalised.
 _PROSE_WORDS = 2
-_NOT_PROSE = _STOP | _BIBLIO | frozenset(
-    "van der den von de del della di du la le ter ten und and et al".split())
 # ä/ö/ü transliterated the German way, for the surname test.
 _UMLAUT_E = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue",
                            "Ä": "Ae", "Ö": "Oe", "Ü": "Ue"})
-# A journal's section letter: "Section A", "Physical Review B",
-# "Proceedings of the Royal Society B: Biological Sciences".
-_SECTION_LETTER_RE = re.compile(r"(?<![\w.'’-])([A-Z])(?![\w'’-])")
+# The section a record's journal names: a capital letter after
+# "Section"/"Sect"/"Series"/"Ser"/"Part", as the journal's last word
+# ("Physical Review B"), or right before a colon ("Society B: ...").
+# "Chemistry – A European Journal" names none.
+_RECORD_SECTION_RES = (
+    re.compile(r"\b(?:Section|Sect|Series|Ser|Part)\.?\s+([A-Z])(?![\w'’-])"),
+    re.compile(r"(?<![\w.'’-])([A-Z])\W*$"),
+    re.compile(r"(?<![\w.'’-])([A-Z]):"),
+)
+# The section an entry prints: after "Sect."/"Section"/"Ser."/"Part".
+_PRINTED_SECTION_RE = re.compile(
+    r"\b(?:Sect|Section|Ser|Part)\.?\s*([A-Z])(?![\w'’-])")
 
 _AGREE, _NEAR, _OFF, _NONE = "agree", "near", "off", "none"
 _ABSENT, _UNPRINTED, _DISAGREE = "record lacks it", "not printed", "disagree"
@@ -245,31 +259,63 @@ def _umlaut_e(text):
     return unicodedata.normalize("NFC", text or "").translate(_UMLAUT_E)
 
 
-def _name_tokens(name):
-    """Comparison words of an author's name under both umlaut
-    transliterations: "Müller" and "Mueller" both give muller and mueller."""
-    words = _tokens(name) | _tokens(_umlaut_e(name))
-    return words | {re.sub(r"([aou])e", r"\1", w) for w in words}
+def _name_units(names):
+    """One unit per word of each author's name, holding that word's
+    spellings under both umlaut transliterations ("Müller" and "Mueller"
+    both give muller and mueller); a unit explains one printed word.
+    Hyphenated names also give their joined form ("romeraparedes")."""
+    units = []
+    for name in names:
+        plain = _norm(name).split()
+        german = _norm(_umlaut_e(name)).split()
+        if len(german) != len(plain):
+            german = plain
+        for p, g in zip(plain, german):
+            units.append({p, g} | {re.sub(r"([aou])e", r"\1", f) for f in (p, g)})
+        units.extend({w} for w in _norm(re.sub(r"[-‐‑]", "", name)).split()
+                     if w not in plain)
+    return units
 
 
-def _prose_words(text):
+def _prose_words(text, journal_words):
     """Lowercase-initial content words of four letters or more, as
-    printed (links already stripped)."""
+    printed (links already stripped). A word with a full stop that
+    abbreviates a word of the record's journal ("anorg." for
+    "anorganische") is a journal abbreviation, not prose."""
     text = re.sub(r"<[^>]*>", " ", unicodedata.normalize("NFC", text))
-    return [w for w in re.findall(r"[^\W_]+", text)
-            if len(w) >= 4 and w.isalpha() and w[0].islower()
-            and w.lower() not in _NOT_PROSE]
+    out = []
+    for m in re.finditer(r"[^\W_]+", text):
+        w = m.group()
+        if (len(w) < 4 or not w.isalpha() or not w[0].islower()
+                or w.lower() in _NOT_EVIDENCE):
+            continue
+        folded = _norm(w)
+        if text[m.end():m.end() + 1] == "." and any(
+                len(folded) < len(j) and _abbreviates(folded, j)
+                for j in journal_words):
+            continue
+        out.append(w)
+    return out
 
 
 def _section_mismatch(text, volume, journal):
-    """A section letter printed on the volume ("C71", "D 66") that the
-    record's journal contradicts, as a reason; None when they agree, no
-    letter is printed, or the journal names no section."""
-    sections = set(_SECTION_LETTER_RE.findall(str(journal or "")))
-    if volume is None or not sections:
+    """A section letter the entry prints that the record's journal
+    contradicts, as a reason; None when they agree, or when either side
+    names no section. The entry prints one on the volume ("C71", "D 66"),
+    after "Sect."/"Section"/"Ser."/"Part", or before a year that comes
+    right before the volume (ACS: "J. Phys. Chem. A 2019, 123")."""
+    journal = str(journal or "")
+    sections = {m for rx in _RECORD_SECTION_RES for m in rx.findall(journal)}
+    if not sections:
         return None
-    printed = set(re.findall(
-        r"(?<![A-Za-z0-9])([A-Z])[ \u00a0]?0*{}(?![0-9])".format(volume), text))
+    printed = set(_PRINTED_SECTION_RE.findall(text))
+    if volume is not None:
+        on_volume = r"0*{}(?![0-9])".format(volume)
+        printed |= set(re.findall(
+            r"(?<![A-Za-z0-9])([A-Z])[ \u00a0]?" + on_volume, text))
+        printed |= set(re.findall(
+            r"(?<![A-Za-z0-9])([A-Z])[ ,\u00a0]*(?:18|19|20)[0-9]{2}[ ,;:\u00a0]+"
+            + on_volume, text))
     wrong = sorted(printed - sections)
     if not wrong:
         return None
@@ -311,19 +357,45 @@ def _abbreviates(token, word):
     return all(c in rest for c in token)
 
 
-def _unexplained(entry_norm, known, journal_words):
-    """Entry words the record does not account for, in printed order:
-    words of four letters or more that are not numbers, stop-words,
-    bibliographic words, words in `known`, or abbreviations of a word of
-    the record's journal."""
-    out = []
+def _paired(items, slots, fits):
+    """Indexes of `items` in a largest one-to-one pairing with `slots`."""
+    owner = {}
+
+    def place(i, seen):
+        for j, slot in enumerate(slots):
+            if j not in seen and fits(items[i], slot):
+                seen.add(j)
+                if j not in owner or place(owner[j], seen):
+                    owner[j] = i
+                    return True
+        return False
+    return {i for i in range(len(items)) if place(i, set())}
+
+
+def _unexplained(entry_norm, title_known, name_units, journal_words):
+    """Printed words the record does not account for, in printed order.
+    Words under four letters, numbers, stop-words, bibliographic words,
+    name particles and words in `title_known` never count. Each word of
+    an author's name and each word of the journal explains one printed
+    word: exact spellings first, then abbreviations of the journal words
+    left over ("cryst" for "crystallographica"). So the journal "Proteins"
+    explains "Proteins" or "Protein", not both."""
+    names = list(name_units)
+    journal = list(journal_words)
+    pending = []
     for tok in entry_norm.split():
-        if (len(tok) < 4 or tok in out or tok in known or tok in _STOP
-                or tok in _BIBLIO or any(c.isdigit() for c in tok)
-                or any(_abbreviates(tok, w) for w in journal_words)):
+        if (len(tok) < 4 or any(c.isdigit() for c in tok)
+                or tok in _NOT_EVIDENCE or tok in title_known):
             continue
-        out.append(tok)
-    return out
+        unit = next((u for u in names if tok in u), None)
+        if unit is not None:
+            names.remove(unit)
+        elif tok in journal:
+            journal.remove(tok)
+        else:
+            pending.append(tok)
+    paired = _paired(pending, journal, _abbreviates)
+    return [t for i, t in enumerate(pending) if i not in paired]
 
 
 def _whole_number(value):
@@ -421,9 +493,7 @@ def same_paper(entry_text, record, printed_doi=None, found_by_search=False):
         surname_checked = True
 
     # 2. Title evidence.
-    known = {"et", "al"}
-    for name in authors + [first_author]:
-        known |= _name_tokens(name)
+    name_units = _name_units(authors or [first_author])
     journal_words = _norm(record.get("journal")).split()
     rec_title = str(record.get("title") or "").strip()
     title_n = _norm(rec_title)
@@ -434,24 +504,26 @@ def same_paper(entry_text, record, printed_doi=None, found_by_search=False):
         return max(len(title_words & set(v.split())) for v in variants)
 
     title_hits = []
+    left = []
     exact_in = [v for v in variants if _contains_phrase(v, title_n)]
     if not title_n:
         diffs.append("record has no title")
         title = _NONE
     elif exact_in:
         title = "exact"
-        extra = min((_unexplained(v, known | title_known, journal_words)
+        extra = min((_unexplained(v, title_known, name_units, journal_words)
                      for v in exact_in), key=len)
     elif any(_title_found_in_text(title_n, v) for v in variants):
         title = "partial"
     else:
         # The record's title is not printed, so its words explain
         # nothing: any that do appear are part of some other title.
-        left = min((_unexplained(v, known, journal_words) for v in variants),
-                   key=len)
+        left = min((_unexplained(v, set(), name_units, journal_words)
+                    for v in variants), key=len)
         title_hits = [w for w in left if w in title_known]
         title = ("different" if len(left) >= _SOMETHING_ELSE
-                 or len(_prose_words(text)) >= _PROSE_WORDS else _NONE)
+                 or len(_prose_words(text, journal_words)) >= _PROSE_WORDS
+                 else _NONE)
 
     # 3. Number evidence.
     runs = _DIGITS_RE.findall(text)
@@ -524,6 +596,12 @@ def same_paper(entry_text, record, printed_doi=None, found_by_search=False):
         if title_hits:
             diffs.append("title: {} of {} words match".format(
                 title_words_found(), len(title_words)))
+        # Exact without a title only when every printed word is explained.
+        stray = [w for w in left if w not in title_known]
+        if stray:
+            diffs.append("{} printed word{} not explained by the record: {}"
+                         .format(len(stray), "" if len(stray) == 1 else "s",
+                                 ", ".join(stray[:5])))
         wrong = [w for w, s in (("volume {}".format(volume),
                                  v_state if not section_wrong else None),
                                 ("page {}".format(page), p_state))

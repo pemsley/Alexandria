@@ -6,10 +6,13 @@ import pytest
 
 from alexandria.ref_check import same_paper, looks_like_article
 
+# Complete as a real record is (ruling 5: on the titleless path a word the
+# record does not explain makes the match loose): the journal, and every
+# author the entries below print.
 REC = dict(title="Highly accurate protein structure prediction with AlphaFold",
-           year=2021, authors=["John Jumper", "Richard Evans"],
-           first_author="John Jumper", volume="596", pages="583-589",
-           doi="10.1038/s41586-021-03819-2")
+           year=2021, authors=["John Jumper", "Richard Evans", "Alexander Pritzel"],
+           first_author="John Jumper", journal="Nature", volume="596",
+           pages="583-589", doi="10.1038/s41586-021-03819-2")
 NUMBERED = ("Jumper, J. et al. Highly accurate protein structure prediction "
             "with AlphaFold. Nature 596, 583–589 (2021).")
 TITLELESS = "Jumper, J. et al. (2021). Nature, 596, 583–589."
@@ -215,7 +218,8 @@ def test_iucr_titleless():
 
 def test_jmb_titleless():
     rec = dict(REC, year=2020, authors=["Jo Smith"], first_author="Jo Smith",
-               volume="432", pages="100-110")
+               journal="Journal of Molecular Biology", volume="432",
+               pages="100-110")
     m = _same("Smith, J. (2020). J. Mol. Biol. 432, 100–110.", rec)
     assert m.same and m.exact
 
@@ -288,8 +292,7 @@ def test_extra_printed_words_are_not_exact():
     text = NUMBERED.replace("AlphaFold.", "AlphaFold bound to things.")
     m = _same(text)
     assert m.same and not m.exact
-    # REC carries no journal, so "nature" is unexplained too.
-    assert ("3 words printed that are not in the record: bound, things, nature"
+    assert ("2 words printed that are not in the record: bound, things"
             in m.differences)
 
 
@@ -335,12 +338,14 @@ def test_one_word_wrong_title_is_not_exact():
     assert m.differences == ["title: 1 of 3 words match"]
 
 
-def test_two_word_wrong_title_is_same():
-    # 6: known limit. "refmac revisited" is two unexplained words, under the
-    # three that mean "something else is printed"; the numbers agree, so
-    # this grades exact. See the round-2 report.
+def test_two_word_wrong_title_is_loose():
+    # 6 and ruling 5: two unexplained words are under the three that mean
+    # "something else is printed", but titleless is exact only when every
+    # printed word is explained.
     m = _same("Emsley, P. (2010). Refmac revisited. Acta Cryst. D66, 486–501.", COOT)
-    assert m.same
+    assert m.same and not m.exact
+    assert m.differences == ["2 printed words not explained by the record: "
+                             "refmac, revisited"]
 
 
 @pytest.mark.parametrize("text,rec", [
@@ -389,18 +394,15 @@ def test_record_without_title_is_loose():
 
 
 def test_extra_words_after_the_exact_title():
-    # 17: against REC, which lists neither Pritzel nor a journal, three
-    # words are unexplained; against a record that explains both, only
-    # "friends" is, and one stray word is tolerated.
+    # 17: only "friends" is unexplained, and one stray word after an exact
+    # title is tolerated; a second is not.
     text = ("Jumper J, Evans R, Pritzel A. Highly accurate protein structure "
             "prediction with AlphaFold and friends. Nature. 2021;596:583-9.")
-    m = _same(text)
+    assert _same(text).exact
+    m = _same(text.replace("and friends", "and good friends"))
     assert m.same and not m.exact
-    assert m.differences == ["3 words printed that are not in the record: "
-                             "pritzel, friends, nature"]
-    full = dict(REC, authors=["John Jumper", "Richard Evans", "Alexander Pritzel"],
-                journal="Nature")
-    assert _same(text, full).exact
+    assert m.differences == ["2 words printed that are not in the record: "
+                             "good, friends"]
 
 
 @pytest.mark.parametrize("text,reason", [
@@ -633,4 +635,131 @@ def test_umlaut_transliteration_both_ways(printed, recorded):
     # Ruling 4.
     rec = dict(REC, first_author=recorded, authors=[recorded])
     m = _same(NUMBERED.replace("Jumper", printed), rec)
+    assert m.same and m.exact
+
+
+# --- fix round 4: controller ruling round 4 ---------------------------------
+
+@pytest.mark.parametrize("text,rec", [
+    # F1: Title Case and capitals, built from journal and author words.
+    ("Jumper, J.; Evans, R.; Pritzel, A. Protein Structure and Function. "
+     "Proteins 2021, 89, 1711–1721.", CASP14),
+    ("Sippl, M. J. Molecular Biology of the Gene. J. Mol. Biol. 1990, 213, "
+     "859–883.", SIPPL),
+    ("Emsley, P.; Lohkamp, B.; Scott, W. G.; Cowtan, K. Crystallographic "
+     "Structure Refinement. Acta Crystallogr., Sect. D: Biol. Crystallogr. "
+     "2010, 66, 486–501.", COOT),
+    ("Kim, Hyun, and Laura Walsh. \"Biological Chemistry of Heme Proteins.\" "
+     "Journal of Biological Chemistry 287, no. 14 (2012): 11021–11030.", KIM),
+    ("Jumper, J. et al. PROTEIN STRUCTURE AND FUNCTION. Proteins 89, "
+     "1711–1721 (2021).", CASP14),
+])
+def test_title_case_wrong_title_is_not_exact(text, rec):
+    # Ruling 5: each journal word and name token explains one printed word,
+    # and titleless is exact only with nothing left unexplained.
+    m = _same(text, rec)
+    assert m.same and not m.exact and m.differences
+
+
+@pytest.mark.parametrize("text,rec", [
+    ("Emsley, P., Lohkamp, B., Scott, W. G. & Cowtan, K. (2010). "
+     "Acta Cryst. D66, 486–501.", COOT),
+    ("Emsley, P.; Lohkamp, B.; Scott, W. G.; Cowtan, K. Acta Crystallogr., "
+     "Sect. D: Biol. Crystallogr. 2010, 66, 486–501.", COOT),
+    ("Jumper, J.; Evans, R.; Pritzel, A. Nature 2021, 596, 583–589.", AF_FULL),
+    ("J. Jumper, R. Evans, A. Pritzel, T. Green, M. Figurnov, O. Ronneberger "
+     "and et al., Nature, 2021, 596, 583–589.", AF_FULL),
+])
+def test_correct_titleless_entries_stay_exact(text, rec):
+    m = _same(text, rec)
+    assert m.same and m.exact and m.differences == []
+
+
+def test_one_for_one_names_the_word_left_over():
+    # "Protein ... Proteins": the journal's own word takes "proteins".
+    m = _same("Jumper, J.; Evans, R.; Pritzel, A. Protein Structure and "
+              "Function. Proteins 2021, 89, 1711–1721.", CASP14)
+    assert m.differences == ["1 printed word not explained by the record: protein"]
+
+
+CHEM_EUR_J = dict(title="A family of chiral catalysts for ring opening", year=2019,
+                  authors=["Anna Schmidt", "Bruno Ortiz", "Chen Li"],
+                  first_author="Anna Schmidt",
+                  journal="Chemistry – A European Journal", volume="25",
+                  pages="3012-3020")
+
+
+@pytest.mark.parametrize("text", [
+    "Schmidt A, Ortiz B, Li C (2019) Chem Eur J 25:3012–3020",
+    "Schmidt A, Ortiz B, Li C. Chem Eur J 25 (2019) 3012–3020",
+])
+def test_article_in_journal_name_is_not_a_section(text):
+    # F2 / ruling 6: "A" in "Chemistry – A European Journal" is no section.
+    m = _same(text, CHEM_EUR_J)
+    assert m.same and m.exact
+
+
+JPCB = dict(title="Hydration dynamics at a protein surface", year=2019,
+            authors=["Kyung Lee", "Sun Park"], first_author="Kyung Lee",
+            journal="The Journal of Physical Chemistry B", volume="123",
+            pages="4567-4575")
+SECTION_C_NOT_A = "journal section C printed, record is section A"
+
+
+@pytest.mark.parametrize("text,rec,reason", [
+    # F3 / ruling 6: section letters away from the volume.
+    ("Sheldrick, G. M. Acta Crystallogr., Sect. C: Struct. Chem. 2015, 71, 3–8.",
+     SHELXT, SECTION_C_NOT_A),
+    ("G. M. Sheldrick, Acta Crystallogr., Sect. C: Struct. Chem., 2015, 71, 3–8.",
+     SHELXT, SECTION_C_NOT_A),
+    ("Lee, K.; Park, S. J. Phys. Chem. A 2019, 123, 4567–4575.", JPCB,
+     "journal section A printed, record is section B"),
+])
+def test_section_letter_away_from_the_volume(text, rec, reason):
+    m = _same(text, rec)
+    assert not m.same and m.differences == [reason]
+
+
+@pytest.mark.parametrize("text,rec", [
+    ("Sheldrick, G. M. Acta Crystallogr., Sect. A: Found. Adv. 2015, 71, 3–8.",
+     SHELXT),
+    ("G. M. Sheldrick, Acta Crystallogr., Sect. A: Found. Adv., 2015, 71, 3–8.",
+     SHELXT),
+    ("Lee, K.; Park, S. J. Phys. Chem. B 2019, 123, 4567–4575.", JPCB),
+])
+def test_section_letter_that_agrees_is_exact(text, rec):
+    m = _same(text, rec)
+    assert m.same and m.exact
+
+
+ZAAC = dict(title="Synthesis and structure of a new boron cluster", year=2019,
+            authors=["Hans Becker", "Ulrich Vogel"], first_author="Hans Becker",
+            journal="Zeitschrift für anorganische und allgemeine Chemie",
+            volume="645", pages="1201-1206")
+MULTIMER_PREPRINT = dict(title=MULTIMER, year=2021,
+                         authors=["Richard Evans", "Michael O'Neill",
+                                  "Alexander Pritzel"],
+                         first_author="Richard Evans", journal="bioRxiv",
+                         volume=None, pages=None)
+
+
+@pytest.mark.parametrize("text,rec", [
+    # F4 / ruling 7: status words and dotted journal abbreviations are not prose.
+    ("H. Becker, U. Vogel, Z. anorg. allg. Chem. 2019, in press.", ZAAC),
+    ("Jumper, J. et al. (2021). Nature, manuscript under review.", AF_FULL),
+    ("R. Evans, ... bioRxiv preprint, posted October 2021.", MULTIMER_PREPRINT),
+])
+def test_status_words_on_a_titleless_entry_are_not_a_title(text, rec):
+    m = _same(text, rec)
+    assert m.same
+
+
+def test_name_particles_are_not_prose():
+    rec = dict(title="Crystal structure of a copper(II) complex", year=2019,
+               authors=["Nur Aisyah binti Ahmad", "Siti Hajar binti Hassan"],
+               first_author="Nur Aisyah binti Ahmad",
+               journal="Acta Crystallographica Section E Crystallographic "
+                       "Communications", volume="75", pages="123-127")
+    m = _same("binti Ahmad, N. A. & binti Hassan, S. H. (2019). Acta Cryst. "
+              "E75, 123–127.", rec)
     assert m.same and m.exact

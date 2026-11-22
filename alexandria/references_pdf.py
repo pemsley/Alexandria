@@ -193,9 +193,27 @@ _ZERO_WIDTH = "".join(["​", "‌", "‍", "﻿", "­"])
 _ZERO_WIDTH_TRANS = str.maketrans("", "", _ZERO_WIDTH)
 
 
+# A bare 1-4 digit run followed by a gap this wide is a margin line
+# number (peer-review manuscripts), not text.
+_MARGIN_GAP = 20.0
+
+
+def _strip_margin_number(chars):
+    """Drop a leading line number that poppler fused onto the line's
+    text. Only a purely-numeric prefix followed by a wide horizontal
+    gap qualifies, so "12." markers and "[3]" labels are untouched."""
+    for n in range(1, min(5, len(chars))):
+        if not chars[n - 1][0].isdigit():
+            break
+        if chars[n][1].x1 - chars[n - 1][1].x2 > _MARGIN_GAP:
+            return chars[n:]
+    return chars
+
+
 def _flush_line(chars, out):
     if not chars:
         return
+    chars = _strip_margin_number(chars)
     line_text = "".join(ch for ch, _ in chars)
     line_text = line_text.translate(_ZERO_WIDTH_TRANS).rstrip()
     if not line_text.strip():

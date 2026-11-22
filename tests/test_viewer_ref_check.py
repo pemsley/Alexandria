@@ -199,16 +199,38 @@ def test_the_pane_takes_about_a_third_of_the_height(viewer_no_sidecar,
     assert 0.55 * height <= paned.get_position() <= 0.75 * height
 
 
-def test_closing_the_pane_hides_it_and_a_new_check_brings_fresh_rows(
+def _check_again(win):
+    win.ref_check_pane._again.emit("clicked")
+    pump_until_idle()
+
+
+def test_closing_the_pane_hides_it_and_the_button_brings_it_back(
         viewer_no_sidecar, fake_live):
+    """Results live for the life of the window: closing the pane only
+    hides it, and the button shows the same rows again, looking nothing
+    up."""
     win = viewer_no_sidecar
     pane = win.ref_check_pane
     _check(win)
     first = list(pane.results)
+    asked = len(fake_live.calls)
     pane.on_close()
     assert not pane.get_visible()
     _check(win)
     assert pane.get_visible()
+    assert pane.results == first
+    assert all(a is b for a, b in zip(first, pane.results))
+    assert len(fake_live.calls) == asked
+    assert win.ref_check_btn.get_sensitive()
+
+
+def test_check_again_brings_fresh_rows(viewer_no_sidecar, fake_live):
+    win = viewer_no_sidecar
+    pane = win.ref_check_pane
+    _check(win)
+    first = list(pane.results)
+    assert pane._again.get_sensitive()
+    _check_again(win)
     assert len(pane.results) == N_ENTRIES
     assert all(a is not b for a, b in zip(first, pane.results))
 
@@ -253,18 +275,54 @@ def test_closing_the_window_stops_the_run(viewer_no_sidecar, slow_fake_live,
     assert late == [], "nothing may reach the pane once the window is closed"
 
 
-def test_a_second_press_during_a_run_starts_nothing(viewer_no_sidecar,
-                                                    slow_fake_live):
+def test_a_second_press_during_a_run_shows_the_pane_and_starts_nothing(
+        viewer_no_sidecar, slow_fake_live):
     win = viewer_no_sidecar
+    pane = win.ref_check_pane
     win._on_check_references(None)
-    assert not win.ref_check_btn.get_sensitive()
+    assert win.ref_check_btn.get_sensitive(), "the button stays usable"
     assert _pump(until=slow_fake_live.first.is_set)
+    assert not pane._again.get_sensitive()
+    pane.on_close()
     win._on_check_references(None)
-    win._on_ref_check_retry([win.ref_check_pane._rows[0].entry])
+    assert pane.get_visible(), "the running check is shown again"
     pump_until_idle()
     assert slow_fake_live.started == N_ENTRIES
-    assert len(win.ref_check_pane.results) == N_ENTRIES
-    assert win.ref_check_btn.get_sensitive()
+    assert len(pane.results) == N_ENTRIES
+    assert pane._again.get_sensitive()
+
+
+def test_retry_and_check_again_during_a_run_start_nothing(
+        viewer_no_sidecar, monkeypatch):
+    """A finished run exists, so only the running-check guard can stop a
+    Retry pressed while Check again is running."""
+    win = viewer_no_sidecar
+    pane = win.ref_check_pane
+    _use_lookups(monkeypatch, ref_check_fakes.fake(fail=("find",)))
+    _check(win)
+    unchecked = [r.entry for r in pane.results if r.verdict == "unchecked"]
+    assert unchecked and win._ref_check_run is not None
+
+    slow = _Slow()
+    real = ref_check.check_entry
+
+    def check_entry(entry, lookups):
+        with slow.lock:
+            slow.started += 1
+        slow.first.set()
+        time.sleep(0.05)
+        return real(entry, lookups)
+
+    monkeypatch.setattr(ref_check, "check_entry", check_entry)
+    _use_lookups(monkeypatch, ref_check_fakes.fake())
+    pane._again.emit("clicked")
+    assert _pump(until=slow.first.is_set)
+    assert win._ref_check_running and win._ref_check_run is not None
+    win._on_ref_check_retry(unchecked)
+    win._on_ref_check_again()
+    pump_until_idle()
+    assert slow.started == N_ENTRIES, "one run of every entry, nothing more"
+    assert len(pane.results) == N_ENTRIES
 
 
 def test_nothing_about_the_manuscript_is_printed(viewer_no_sidecar, fake_live,
@@ -291,7 +349,7 @@ def test_the_bibliography_is_parsed_off_the_main_thread_and_once(
 
     monkeypatch.setattr(viewer.references_pdf, "parse_bibliography", parse)
     _check(win)
-    _check(win)
+    _check_again(win)
     assert len(threads) == 1, "a second check reuses the parsed list"
     assert threads[0] is not threading.main_thread()
     assert len(win.ref_check_pane.results) == N_ENTRIES
@@ -346,6 +404,33 @@ def test_retry_rechecks_only_the_unchecked_entries(viewer_no_sidecar,
     assert run.retraction_complete is False, \
         "the original run's partial retraction check still stands"
     assert not any(r.verdict == "unchecked" for r in pane.results)
+
+
+def test_a_failure_is_logged_by_its_type_only(viewer_no_sidecar, fake_live,
+                                               monkeypatch, capsys):
+    def unreadable(path):
+        raise RuntimeError("cannot read " + path)
+
+    def broken(*_a, **_kw):
+        raise ValueError("entry text: secret complex " + NAME)
+
+    monkeypatch.setattr(viewer.references_pdf, "parse_bibliography", unreadable)
+    win = viewer_no_sidecar
+    capsys.readouterr()
+    _check(win)
+    out = capsys.readouterr()
+    assert "RuntimeError" in out.out
+    win._ref_check_entries = None
+    monkeypatch.setattr(viewer.references_pdf, "parse_bibliography",
+                        lambda path: [{"n": 1, "text": "x", "doi": None}])
+    monkeypatch.setattr(ref_check, "check_entries", broken)
+    _check_again(win)
+    out2 = capsys.readouterr()
+    assert "ValueError" in out2.out
+    stem = os.path.splitext(NAME)[0]
+    for text in (out.out, out.err, out2.out, out2.err):
+        assert stem not in text and "secret" not in text
+        assert "cannot read" not in text
 
 
 def test_a_run_that_breaks_still_finishes(viewer_no_sidecar, fake_live,

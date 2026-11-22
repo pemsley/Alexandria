@@ -821,7 +821,8 @@ class PdfViewerWindow(Gtk.Window):
             citing_sentences_for=self._citing_sentences_for,
             abstract_for=self._ref_check_abstract,
             on_retry=self._on_ref_check_retry,
-            on_close=self._close_ref_check_pane)
+            on_close=self._close_ref_check_pane,
+            on_check_again=self._on_ref_check_again)
         self.ref_check_pane.set_visible(False)
         self._ref_check_paned = Gtk.Paned(
             orientation=Gtk.Orientation.VERTICAL)
@@ -2378,9 +2379,20 @@ class PdfViewerWindow(Gtk.Window):
     # under review must leave no trace in it.
 
     def _on_check_references(self, _button):
-        """Check the whole reference list. Parsing and lookups run on a
-        worker thread; the button is insensitive, and a press does
-        nothing, while a check is running."""
+        """Check the whole reference list. Results live for the life of
+        the window: while a check runs, or once one has finished, a press
+        shows the pane again with its rows (closing the pane only hides
+        it). A new check starts from here only when none has run; after
+        that, from the pane's Check again. Parsing and lookups run on a
+        worker thread."""
+        if self._ref_check_running or self._ref_check_run is not None:
+            self._show_ref_check_pane()
+            return
+        self._start_ref_check(self._parsed_bibliography(), None)
+
+    def _on_ref_check_again(self):
+        """The pane's Check again: every reference looked up afresh.
+        Nothing while a check is running."""
         if self._ref_check_running:
             return
         self._start_ref_check(self._parsed_bibliography(), None)
@@ -2389,14 +2401,15 @@ class PdfViewerWindow(Gtk.Window):
         """The pane's Retry: check `entries` (those that could not be
         checked) again, and finish with the whole list, theirs
         replaced. Nothing while a check is running."""
-        if (self._ref_check_running or self._ref_check_run is None
-                or not entries):
+        if self._ref_check_running:
+            return
+        if self._ref_check_run is None or not entries:
             return
         self._start_ref_check(list(entries), self._ref_check_run)
 
     def _start_ref_check(self, entries, base):
         self._ref_check_running = True
-        self.ref_check_btn.set_sensitive(False)
+        self.ref_check_pane.set_busy(True)
         threading.Thread(target=self._ref_check_worker,
                          args=(entries, base), name="ref-check",
                          daemon=True).start()
@@ -2421,7 +2434,10 @@ class PdfViewerWindow(Gtk.Window):
         if entries is None:
             try:
                 entries = references_pdf.parse_bibliography(self.pdf_path)
-            except Exception:
+            except Exception as e:
+                # The type only: a message can carry the path or text.
+                print("[viewer] reference check: reading the reference "
+                      "list failed ({})".format(type(e).__name__))
                 entries = []
         if base is None:
             GLib.idle_add(self._ref_check_begin, entries)
@@ -2433,10 +2449,12 @@ class PdfViewerWindow(Gtk.Window):
                     entries, ref_check.Lookups.live(),
                     on_result=self._ref_check_deliver,
                     should_stop=self._ref_check_stop.is_set)
-            except Exception:
+            except Exception as e:
                 # One entry failing never gets here; this is the run
                 # itself failing. Every row still gets a verdict, and
-                # the button comes back.
+                # the pane can check again. The type only is logged.
+                print("[viewer] reference check failed ({})".format(
+                    type(e).__name__))
                 run = ref_check.CheckRun(
                     [ref_check.RefResult(
                         e, "unchecked",
@@ -2470,7 +2488,6 @@ class PdfViewerWindow(Gtk.Window):
             return False
         self._ref_check_run = run
         self._ref_check_running = False
-        self.ref_check_btn.set_sensitive(True)
         self.ref_check_pane.finish(run)
         return False
 

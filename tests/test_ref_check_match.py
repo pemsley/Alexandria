@@ -85,8 +85,12 @@ def test_surname_first_form_and_particles():
 
 
 def test_surname_must_be_whole_word():
+    # "Jump" is not found in "Jumper". With the title printed in full that
+    # is a loose match naming the author (final review I2), never exact.
     rec = dict(REC, first_author="John Jump", authors=["John Jump"])
-    assert not same_paper(NUMBERED, rec, printed_doi=REC["doi"]).same
+    m = same_paper(NUMBERED, rec, printed_doi=REC["doi"])
+    assert not m.exact
+    assert "record's first author John Jump not printed" in m.differences
 
 
 def test_consortium_author_is_capped_at_loose():
@@ -302,7 +306,9 @@ def test_title_needs_word_boundary():
 
 
 def test_surname_absent_says_why():
-    m = _same(NUMBERED, dict(REC, first_author="Ann Jones", authors=["Ann Jones"]))
+    # Another title as well: a surname alone would now be loose (I2).
+    m = _same(NUMBERED, dict(REC, first_author="Ann Jones", authors=["Ann Jones"],
+                             title="A survey of cryo-EM methods"))
     assert not m.same and m.differences == ["surname Jones not printed"]
 
 
@@ -763,3 +769,153 @@ def test_name_particles_are_not_prose():
     m = _same("binti Ahmad, N. A. & binti Hassan, S. H. (2019). Acta Cryst. "
               "E75, 123–127.", rec)
     assert m.same and m.exact
+
+
+# --- final review I2: a disagreement on the surname alone is loose --------
+
+_TAIL = ("Highly accurate protein structure prediction with AlphaFold. "
+         "Nature 596, 583–589 (2021).")
+
+
+def _person(name, *more):
+    return dict(REC, first_author=name, authors=[name] + list(more))
+
+
+@pytest.mark.parametrize("text,record,author", [
+    ("Jumper, J., Evans, R. & Pritzel, A. " + _TAIL,          # given/family swapped
+     _person("Jumper John", "Evans Richard"), "Jumper John"),
+    ("Berg, A. van der, Evans, R. " + _TAIL,
+     _person("Anna van der Berg", "Richard Evans"), "Anna van der Berg"),
+    ("García, J., Evans, R. " + _TAIL,
+     _person("Juan García López", "Richard Evans"), "Juan García López"),
+    ("AlphaFold Consortium. " + _TAIL, REC, "John Jumper"),
+    ("Mueller, J., Evans, R. " + _TAIL,                     # record dropped the umlaut
+     _person("Jurgen Muller", "Richard Evans"), "Jurgen Muller"),
+])
+def test_surname_alone_disagreeing_is_loose_with_the_author_named(
+        text, record, author):
+    m = same_paper(text, record, printed_doi=REC["doi"])
+    assert m.same and not m.exact and not m.year_differs
+    assert "record's first author {} not printed".format(author) in m.differences
+
+
+def test_surname_alone_disagreeing_without_a_title_needs_volume_and_page():
+    rec = _person("Anna van der Berg", "Richard Evans")
+    m = same_paper("Berg, A. van der & Evans, R. (2021). Nature 596, 583–589.",
+                   rec, printed_doi=REC["doi"])
+    assert m.same and not m.exact
+    assert "record's first author Anna van der Berg not printed" in m.differences
+    m = same_paper("Berg, A. van der & Evans, R. (2021). Nature 596.", rec,
+                   printed_doi=REC["doi"])
+    assert not m.same and m.differences == ["surname van der Berg not printed"]
+
+
+def test_surname_alone_disagreeing_keeps_the_year_rule():
+    m = same_paper("Mueller, J., Evans, R. " + _TAIL,
+                   dict(_person("Jurgen Muller", "Richard Evans"), year=2015))
+    assert m.same and m.year_differs
+    assert "year printed 2021, record 2015" in m.differences
+
+
+def test_wrong_author_and_wrong_title_beside_the_dois_numbers_is_another_paper():
+    """The classic Frankenstein copies the DOI's volume and pages; a
+    different title and a different first author together are not a
+    disagreement on the surname alone."""
+    m = same_paper("Smith, A. & Jones, B. (2021). A survey of cryo-EM methods "
+                   "for membrane proteins. Nature 596, 583–589.", REC,
+                   printed_doi=REC["doi"])
+    assert not m.same and m.differences == ["surname Jumper not printed"]
+
+
+def test_surname_rescue_needs_a_title_of_substance():
+    rec = dict(_person("Ann Jones"), title="Introduction", volume="1",
+               pages="1-2", journal="J. Struct. Biol.")
+    m = same_paper("Smith, J. (2021). Introduction to cryo-EM. J. Struct. "
+                   "Biol. 12, 34-56.", rec, found_by_search=True)
+    assert not m.same and m.differences == ["surname Jones not printed"]
+
+
+# --- final review I3: positive evidence of an article ---------------------
+
+@pytest.mark.parametrize("text", [
+    "Stryer, L. (1995). Biochemistry, 4th ed. New York: W. H. Freeman.",
+    "DeLano, W. L. (2002). The PyMOL Molecular Graphics System. DeLano "
+    "Scientific, San Carlos, CA.",
+    "R Core Team (2021). R: A language and environment for statistical "
+    "computing. R Foundation for Statistical Computing, Vienna, Austria.",
+    "Drenth, J. (2007). Principles of Protein X-ray Crystallography. "
+    "Springer, New York.",
+    "International Tables for Crystallography (2006). Vol. F. Dordrecht: "
+    "Kluwer.",
+    "International Tables for Crystallography (2006). Vol. F, ch. 18.4, "
+    "pp. 375-381. Dordrecht: Kluwer.",
+    "Jumper, J. et al. (2021). Nature, in press.",
+    "Smith, J. Things. J. Mol. Biol. 431, 100-110.",           # no year
+])
+def test_no_volume_and_page_is_not_an_article(text):
+    assert looks_like_article(text) is False
+
+
+@pytest.mark.parametrize("text", [
+    NUMBERED, TITLELESS,
+    "Jumper J, Evans R. Highly accurate. Nature. 2021;596(7873):583-9.",
+    "Jumper, J.; Evans, R. Nature 2021, 596, 583–589.",
+    "Emsley, P. et al. (2010). Acta Cryst. D66, 486–501.",
+    "Smith, J. Things. J. Mol. Biol. 431 (2019) 100–110.",
+    "Smith J. Things. Sci Adv 2021;7:eabc1234.",
+    "Smith, J. Things. Phys. Rev. B 99, 014101 (2019).",
+    "Smith J (2021) Things. PLoS Comput Biol 17(3): e1008795.",
+    "Smith, J. (2019). Things. Nature (London) 596, 583.",
+])
+def test_volume_and_page_with_a_year_is_an_article(text):
+    assert looks_like_article(text) is True
+
+
+@pytest.mark.parametrize("text", [
+    "Evans, R. et al. (2021). Protein complex prediction with "
+    "AlphaFold-Multimer. bioRxiv.",
+    "Smith, J. (2020). Things. medRxiv 2020.05.10.20097261.",
+    "Smith, J. (2022). Things. arXiv:2207.12657.",
+    "Smith, J. (2021). Things. ChemRxiv.",
+    "Smith, J. (2021). Things. Research Square.",
+    "Smith, J. (2020). Things. SSRN.",
+    "Smith, J. (2020). Things. Preprint.",
+])
+def test_a_preprint_with_a_year_is_searched(text):
+    assert looks_like_article(text) is True
+
+
+def test_a_preprint_needs_a_year():
+    assert looks_like_article("Smith, J. Things about stuff. bioRxiv.") is False
+
+
+# --- final review I4: a few stray lowercase words are not a title ---------
+
+_NO_NUMBERS = dict(REC, volume=None, pages=None, issue=None)
+
+
+@pytest.mark.parametrize("record", [REC, _NO_NUMBERS])
+@pytest.mark.parametrize("text,words", [
+    ("For recent reviews, see: Jumper, J.; Evans, R. Nature 2021, in press.",
+     "recent, reviews"),
+    ("Jumper, J., Evans, R. & Pritzel, A. (2021). Nature, early view.",
+     "early, view"),
+    ("Jumper, J. et al. (2021). Nature, corrected proof.", "corrected, proof"),
+])
+def test_two_stray_lowercase_words_are_loose_not_another_paper(
+        text, words, record):
+    m = same_paper(text, record, printed_doi=REC["doi"])
+    assert m.same and not m.exact
+    assert "2 printed words not explained by the record: " + words \
+        in m.differences
+
+
+@pytest.mark.parametrize("text", [
+    "Jumper, J. et al. (2021). Nature 601, early view.",      # volume disagrees
+    "Jumper, J. et al. (2015). Nature, early view.",          # year off
+    "Jumper, J. et al. (2021). Nature, the early fold view.", # three words
+])
+def test_stray_lowercase_words_with_something_disagreeing_stay_another_paper(
+        text):
+    m = same_paper(text, REC, printed_doi=REC["doi"])
+    assert not m.same and m.differences == ["title not found in entry"]

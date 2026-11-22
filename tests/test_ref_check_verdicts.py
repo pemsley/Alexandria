@@ -13,7 +13,7 @@ from tests.test_ref_check_match import NUMBERED, REC, TITLELESS
 
 E_DOI   = {"n": 1, "text": NUMBERED, "doi": REC["doi"]}
 E_NODOI = {"n": 2, "text": NUMBERED, "doi": None}
-OTHER   = dict(REC, doi="10.1/other", title="A survey of cryo-EM methods",
+OTHER   = dict(REC, doi="10.5555/other", title="A survey of cryo-EM methods",
                first_author="Ann Jones", authors=["Ann Jones"])
 
 
@@ -32,16 +32,16 @@ def test_details_differ():
 
 
 def test_frankenstein_doi_with_intended_paper():
-    e = dict(E_DOI, doi="10.1/other")
-    r = check_entry(e, fake(records={"10.1/other": OTHER, REC["doi"]: REC},
+    e = dict(E_DOI, doi="10.5555/other")
+    r = check_entry(e, fake(records={"10.5555/other": OTHER, REC["doi"]: REC},
                             finds={NUMBERED: (REC["doi"], "crossref-biblio")}))
     assert r.verdict == "doi-elsewhere"
-    assert r.record["doi"] == "10.1/other" and r.intended["doi"] == REC["doi"]
+    assert r.record["doi"] == "10.5555/other" and r.intended["doi"] == REC["doi"]
     assert is_problem(r)
 
 
 def test_unregistered_doi():
-    r = check_entry(dict(E_DOI, doi="10.1/bogus"), fake(registered={"10.1/bogus": False}))
+    r = check_entry(dict(E_DOI, doi="10.5555/bogus"), fake(registered={"10.5555/bogus": False}))
     assert r.verdict == "doi-not-found"
 
 
@@ -65,9 +65,9 @@ def test_no_doi_found_exact():
 
 
 def test_finder_hit_that_is_another_paper_is_not_found_with_closest():
-    r = check_entry(E_NODOI, fake(records={"10.1/other": OTHER},
-                                  finds={NUMBERED: ("10.1/other", "crossref-biblio")}))
-    assert r.verdict == "not-found" and r.closest["doi"] == "10.1/other"
+    r = check_entry(E_NODOI, fake(records={"10.5555/other": OTHER},
+                                  finds={NUMBERED: ("10.5555/other", "crossref-biblio")}))
+    assert r.verdict == "not-found" and r.closest["doi"] == "10.5555/other"
 
 
 def test_nothing_found():
@@ -86,8 +86,8 @@ def test_debris_is_not_checked():                             # Review Focus 5
 
 @pytest.mark.parametrize("rec", [
     dict(REC, is_retracted=True),
-    dict(REC, crossmark={"type": "retraction", "label": "Retracted", "year": 2022, "doi": "10.1/ret"}),
-    dict(REC, crossmark={"type": "expression_of_concern", "label": "Concern", "year": 2022, "doi": "10.1/eoc"}),
+    dict(REC, crossmark={"type": "retraction", "label": "Retracted", "year": 2022, "doi": "10.5555/ret"}),
+    dict(REC, crossmark={"type": "expression_of_concern", "label": "Concern", "year": 2022, "doi": "10.5555/eoc"}),
 ])
 def test_retracted(rec):
     r = check_entry(E_DOI, fake(records={REC["doi"]: rec}))
@@ -95,17 +95,17 @@ def test_retracted(rec):
 
 
 def test_correction_is_not_flagged():
-    rec = dict(REC, crossmark={"type": "correction", "label": "Correction", "year": 2022, "doi": "10.1/c"})
+    rec = dict(REC, crossmark={"type": "correction", "label": "Correction", "year": 2022, "doi": "10.5555/c"})
     assert check_entry(E_DOI, fake(records={REC["doi"]: rec})).verdict == "ok-exact"
 
 
 def test_preprint_note():
-    r = check_entry(E_DOI, fake(records={REC["doi"]: dict(REC, published_doi="10.1/pub")}))
-    assert r.verdict == "ok-exact" and r.published_doi == "10.1/pub"
+    r = check_entry(E_DOI, fake(records={REC["doi"]: dict(REC, published_doi="10.5555/pub")}))
+    assert r.verdict == "ok-exact" and r.published_doi == "10.5555/pub"
 
 
 @pytest.mark.parametrize("entry,fail", [(E_DOI, {"record"}), (E_NODOI, {"find"}),
-                                        (dict(E_DOI, doi="10.1/bogus"), {"registered"})])
+                                        (dict(E_DOI, doi="10.5555/bogus"), {"registered"})])
 def test_failed_lookup_is_unchecked_never_not_found(entry, fail):
     r = check_entry(entry, fake(fail=fail))
     assert r.verdict == "unchecked" and not is_problem(r)
@@ -138,51 +138,52 @@ def test_exact_by_printed_doi_names_its_strategy():
 
 
 def test_frankenstein_doi_carries_the_comparison_evidence():
-    e = dict(E_DOI, doi="10.1/other")
-    r = check_entry(e, fake(records={"10.1/other": OTHER}))
+    e = dict(E_DOI, doi="10.5555/other")
+    r = check_entry(e, fake(records={"10.5555/other": OTHER}))
     assert r.verdict == "doi-elsewhere" and r.intended is None
     assert r.differences == same_paper(NUMBERED, OTHER).differences
     assert r.differences == ["surname Jones not printed"]
-    assert "10.1/other" in r.reason
+    assert "10.5555/other" in r.reason
 
 
 def test_intended_is_kept_only_when_it_is_the_paper_printed():
-    e = dict(E_DOI, doi="10.1/other")
-    third = dict(OTHER, doi="10.1/third")
-    r = check_entry(e, fake(records={"10.1/other": OTHER, "10.1/third": third},
-                            finds={NUMBERED: ("10.1/third", "crossref-biblio")}))
+    e = dict(E_DOI, doi="10.5555/other")
+    third = dict(OTHER, doi="10.5555/third")
+    r = check_entry(e, fake(records={"10.5555/other": OTHER, "10.5555/third": third},
+                            finds={NUMBERED: ("10.5555/third", "crossref-biblio")}))
     assert r.verdict == "doi-elsewhere" and r.intended is None
 
 
 def test_intended_is_not_the_record_the_doi_already_gave():
-    e = dict(E_DOI, doi="10.1/other")
-    f = fake(records={"10.1/other": OTHER},
-             finds={NUMBERED: ("10.1/OTHER", "crossref-biblio")})
+    e = dict(E_DOI, doi="10.5555/other")
+    f = fake(records={"10.5555/other": OTHER},
+             finds={NUMBERED: ("10.5555/OTHER", "crossref-biblio")})
     r = check_entry(e, f)
     assert r.verdict == "doi-elsewhere" and r.intended is None
-    assert ("record", "10.1/OTHER") not in f.calls
+    assert ("record", "10.5555/OTHER") not in f.calls
 
 
 def test_retraction_of_the_intended_paper_keeps_doi_elsewhere():
-    e = dict(E_DOI, doi="10.1/other")
+    e = dict(E_DOI, doi="10.5555/other")
     retracted = dict(REC, crossmark={"type": "retraction", "label": "Retracted",
-                                     "year": 2022, "doi": "10.1/ret"})
-    r = check_entry(e, fake(records={"10.1/other": OTHER, REC["doi"]: retracted},
+                                     "year": 2022, "doi": "10.5555/ret"})
+    r = check_entry(e, fake(records={"10.5555/other": OTHER, REC["doi"]: retracted},
                             finds={NUMBERED: (REC["doi"], "crossref-biblio")}))
     assert r.verdict == "doi-elsewhere"
-    assert r.retraction == {"label": "Retracted", "year": 2022, "doi": "10.1/ret",
-                            "of": "intended", "type": "retraction"}
+    assert r.retraction == {"label": "Retracted", "year": 2022, "doi": "10.5555/ret",
+                            "of": "intended", "type": "retraction",
+                            "source": "crossref"}
 
 
 def test_retraction_of_the_wrong_paper_keeps_doi_elsewhere():
-    e = dict(E_DOI, doi="10.1/other")
-    r = check_entry(e, fake(records={"10.1/other": dict(OTHER, is_retracted=True)}))
+    e = dict(E_DOI, doi="10.5555/other")
+    r = check_entry(e, fake(records={"10.5555/other": dict(OTHER, is_retracted=True)}))
     assert r.verdict == "doi-elsewhere" and r.retraction["of"] == "record"
 
 
 def test_retraction_of_the_intended_paper_is_the_one_reported():
-    e = dict(E_DOI, doi="10.1/other")
-    r = check_entry(e, fake(records={"10.1/other": dict(OTHER, is_retracted=True),
+    e = dict(E_DOI, doi="10.5555/other")
+    r = check_entry(e, fake(records={"10.5555/other": dict(OTHER, is_retracted=True),
                                      REC["doi"]: dict(REC, is_retracted=True)},
                             finds={NUMBERED: (REC["doi"], "crossref-biblio")}))
     assert r.verdict == "doi-elsewhere" and r.retraction["of"] == "intended"
@@ -198,15 +199,15 @@ def test_retraction_outranks_loose_and_details_differ_and_keeps_evidence():
 
 def test_retraction_reason_gives_year_and_notice():
     rec = dict(REC, crossmark={"type": "retraction", "label": "Retracted",
-                               "year": 2022, "doi": "10.1/ret"})
+                               "year": 2022, "doi": "10.5555/ret"})
     r = check_entry(E_DOI, fake(records={REC["doi"]: rec}))
-    assert "2022" in r.reason and "10.1/ret" in r.reason
+    assert "2022" in r.reason and "10.5555/ret" in r.reason
 
 
 def test_openalex_retraction_outranks_a_crossref_concern():
     rec = dict(REC, is_retracted=True,
                crossmark={"type": "expression_of_concern", "label": "Concern",
-                          "year": 2020, "doi": "10.1/eoc"})
+                          "year": 2020, "doi": "10.5555/eoc"})
     r = check_entry(E_DOI, fake(records={REC["doi"]: rec}))
     assert r.retraction["type"] == "retraction"
 
@@ -218,59 +219,59 @@ def test_retracted_search_hit_is_retracted():
 
 
 def test_preprint_note_on_doi_elsewhere_is_the_intended_papers():
-    e = dict(E_DOI, doi="10.1/other")
+    e = dict(E_DOI, doi="10.5555/other")
     r = check_entry(e, fake(
-        records={"10.1/other": dict(OTHER, published_doi="10.1/wrong-pub"),
-                 REC["doi"]: dict(REC, published_doi="10.1/pub")},
+        records={"10.5555/other": dict(OTHER, published_doi="10.5555/wrong-pub"),
+                 REC["doi"]: dict(REC, published_doi="10.5555/pub")},
         finds={NUMBERED: (REC["doi"], "crossref-biblio")}))
-    assert r.verdict == "doi-elsewhere" and r.published_doi == "10.1/pub"
+    assert r.verdict == "doi-elsewhere" and r.published_doi == "10.5555/pub"
 
 
 SEARCH_INCOMPLETE = "the search for the cited paper could not be completed"
 
 
 def test_failed_search_for_the_intended_paper_keeps_doi_elsewhere():
-    e = dict(E_DOI, doi="10.1/other")
-    r = check_entry(e, fake(records={"10.1/other": OTHER}, fail={"find"}))
+    e = dict(E_DOI, doi="10.5555/other")
+    r = check_entry(e, fake(records={"10.5555/other": OTHER}, fail={"find"}))
     assert r.verdict == "doi-elsewhere" and is_problem(r)
-    assert r.intended is None and r.record["doi"] == "10.1/other"
+    assert r.intended is None and r.record["doi"] == "10.5555/other"
     assert r.differences == ["surname Jones not printed"]
     assert SEARCH_INCOMPLETE in r.reason
 
 
 def test_incomplete_search_finding_another_paper_leaves_intended_unnamed():
-    e = dict(E_DOI, doi="10.1/other")
-    third = dict(OTHER, doi="10.1/third")
-    r = check_entry(e, fake(records={"10.1/other": OTHER, "10.1/third": third},
-                            finds={NUMBERED: ("10.1/third", "crossref-biblio", True)}))
+    e = dict(E_DOI, doi="10.5555/other")
+    third = dict(OTHER, doi="10.5555/third")
+    r = check_entry(e, fake(records={"10.5555/other": OTHER, "10.5555/third": third},
+                            finds={NUMBERED: ("10.5555/third", "crossref-biblio", True)}))
     assert r.verdict == "doi-elsewhere" and r.intended is None
     assert SEARCH_INCOMPLETE in r.reason
 
 
 def test_incomplete_search_finding_the_printed_doi_again_says_so():
-    e = dict(E_DOI, doi="10.1/other")
-    r = check_entry(e, fake(records={"10.1/other": OTHER},
-                            finds={NUMBERED: ("10.1/other", "crossref-biblio", True)}))
+    e = dict(E_DOI, doi="10.5555/other")
+    r = check_entry(e, fake(records={"10.5555/other": OTHER},
+                            finds={NUMBERED: ("10.5555/other", "crossref-biblio", True)}))
     assert r.verdict == "doi-elsewhere" and r.intended is None
     assert SEARCH_INCOMPLETE in r.reason
 
 
 def test_incomplete_search_finding_the_intended_paper_is_used():
-    e = dict(E_DOI, doi="10.1/other")
-    r = check_entry(e, fake(records={"10.1/other": OTHER, REC["doi"]: REC},
+    e = dict(E_DOI, doi="10.5555/other")
+    r = check_entry(e, fake(records={"10.5555/other": OTHER, REC["doi"]: REC},
                             finds={NUMBERED: (REC["doi"], "crossref-biblio", True)}))
     assert r.verdict == "doi-elsewhere" and r.intended["doi"] == REC["doi"]
     assert SEARCH_INCOMPLETE not in r.reason
 
 
 def test_completed_search_finding_nothing_says_nothing_about_it():
-    r = check_entry(dict(E_DOI, doi="10.1/other"), fake(records={"10.1/other": OTHER}))
+    r = check_entry(dict(E_DOI, doi="10.5555/other"), fake(records={"10.5555/other": OTHER}))
     assert SEARCH_INCOMPLETE not in r.reason
 
 
 def test_failed_record_of_the_intended_paper_keeps_doi_elsewhere():
-    e = dict(E_DOI, doi="10.1/other")
-    f = fake(records={"10.1/other": OTHER},
+    e = dict(E_DOI, doi="10.5555/other")
+    f = fake(records={"10.5555/other": OTHER},
              finds={NUMBERED: (REC["doi"], "crossref-biblio")})
     first = f.record
 
@@ -285,8 +286,8 @@ def test_failed_record_of_the_intended_paper_keeps_doi_elsewhere():
 
 
 def test_failed_search_behind_an_unregistered_doi_is_unchecked():
-    e = dict(E_DOI, doi="10.1/bogus")
-    r = check_entry(e, fake(registered={"10.1/bogus": False}, fail={"find"}))
+    e = dict(E_DOI, doi="10.5555/bogus")
+    r = check_entry(e, fake(registered={"10.5555/bogus": False}, fail={"find"}))
     assert r.verdict == "unchecked"
 
 
@@ -297,7 +298,7 @@ def test_failed_record_of_a_search_hit_is_unchecked():
 
 
 def test_search_hit_whose_record_cannot_be_read_is_unchecked():
-    r = check_entry(E_NODOI, fake(finds={NUMBERED: ("10.1/gone", "title-search")}))
+    r = check_entry(E_NODOI, fake(finds={NUMBERED: ("10.5555/gone", "title-search")}))
     assert r.verdict == "unchecked" and not is_problem(r)
 
 
@@ -311,14 +312,14 @@ def test_incomplete_search_hit_that_is_the_paper_is_used():
 
 
 def test_incomplete_search_hit_that_is_another_paper_is_unchecked():
-    r = check_entry(E_NODOI, fake(records={"10.1/other": OTHER},
-                                  finds={NUMBERED: ("10.1/other", "crossref-biblio", True)}))
+    r = check_entry(E_NODOI, fake(records={"10.5555/other": OTHER},
+                                  finds={NUMBERED: ("10.5555/other", "crossref-biblio", True)}))
     assert r.verdict == "unchecked" and not is_problem(r)
     assert r.closest is None and SEARCH_INCOMPLETE_BY_SEARCH in r.reason
 
 
 def test_incomplete_search_hit_whose_record_cannot_be_read_says_so():
-    r = check_entry(E_NODOI, fake(finds={NUMBERED: ("10.1/gone", "title-search", True)}))
+    r = check_entry(E_NODOI, fake(finds={NUMBERED: ("10.5555/gone", "title-search", True)}))
     assert r.verdict == "unchecked" and SEARCH_INCOMPLETE_BY_SEARCH in r.reason
 
 
@@ -328,8 +329,8 @@ def test_incomplete_search_with_no_hit_is_unchecked():
 
 
 def test_complete_search_hit_that_is_another_paper_stays_not_found():
-    r = check_entry(E_NODOI, fake(records={"10.1/other": OTHER},
-                                  finds={NUMBERED: ("10.1/other", "crossref-biblio", False)}))
+    r = check_entry(E_NODOI, fake(records={"10.5555/other": OTHER},
+                                  finds={NUMBERED: ("10.5555/other", "crossref-biblio", False)}))
     assert r.verdict == "not-found" and SEARCH_INCOMPLETE_BY_SEARCH not in r.reason
 
 
@@ -345,7 +346,7 @@ def test_incomplete_search_completing_a_truncated_doi_is_used():
 
 
 @pytest.mark.parametrize("hit,records", [
-    ("10.1/other", {"10.1/other": OTHER}),                    # not a completion
+    ("10.5555/other", {"10.5555/other": OTHER}),                    # not a completion
     (REC["doi"], {REC["doi"]: OTHER}),                       # completion, other paper
     (None, {}),                                               # nothing
 ])
@@ -358,8 +359,8 @@ def test_incomplete_search_behind_an_unregistered_doi_is_unchecked(hit, records)
 
 def test_complete_search_behind_an_unregistered_doi_still_says_not_registered():
     r = check_entry(TRUNCATED, fake(
-        registered={TRUNCATED["doi"]: False}, records={"10.1/other": OTHER},
-        finds={NUMBERED: ("10.1/other", "crossref-biblio", False)}))
+        registered={TRUNCATED["doi"]: False}, records={"10.5555/other": OTHER},
+        finds={NUMBERED: ("10.5555/other", "crossref-biblio", False)}))
     assert r.verdict == "doi-not-found"
 
 
@@ -384,9 +385,9 @@ def test_truncated_doi_whose_completion_cannot_be_read_is_unchecked():
 
 
 def test_truncated_doi_needs_the_same_paper():
-    e = dict(E_DOI, doi="10.1/oth")
-    r = check_entry(e, fake(registered={"10.1/oth": False}, records={"10.1/other": OTHER},
-                            finds={NUMBERED: ("10.1/other", "crossref-biblio")}))
+    e = dict(E_DOI, doi="10.5555/oth")
+    r = check_entry(e, fake(registered={"10.5555/oth": False}, records={"10.5555/other": OTHER},
+                            finds={NUMBERED: ("10.5555/other", "crossref-biblio")}))
     assert r.verdict == "doi-not-found"
 
 
@@ -421,10 +422,10 @@ def test_doi_case_does_not_matter():
 
 
 def test_not_found_closest_carries_the_comparison_evidence():
-    r = check_entry(E_NODOI, fake(records={"10.1/other": OTHER},
-                                  finds={NUMBERED: ("10.1/other", "crossref-biblio")}))
+    r = check_entry(E_NODOI, fake(records={"10.5555/other": OTHER},
+                                  finds={NUMBERED: ("10.5555/other", "crossref-biblio")}))
     assert r.differences == ["surname Jones not printed"]
-    assert r.record is None and "10.1/other" in r.reason
+    assert r.record is None and "10.5555/other" in r.reason
 
 
 def test_blank_printed_doi_is_no_doi():
@@ -476,13 +477,13 @@ def finders(monkeypatch):
 
 CHAIN_TEXT = ("Jumper, J., Evans, R. (2021). Highly accurate protein structure "
               "prediction with AlphaFold. Nature 596:583-589.")
-AUTHOR_YEAR = {"n": 7, "text": CHAIN_TEXT, "doi": "10.1/printed",
+AUTHOR_YEAR = {"n": 7, "text": CHAIN_TEXT, "doi": "10.5555/printed",
                "surname": "Jumper", "year": 2021, "journal": "Nature"}
 
 
 def test_chain_takes_the_printed_doi_first(finders):
     answers, calls = finders
-    assert find_entry_doi(AUTHOR_YEAR) == ("10.1/printed", "entry-doi")
+    assert find_entry_doi(AUTHOR_YEAR) == ("10.5555/printed", "entry-doi")
     assert calls == []
 
 
@@ -493,8 +494,8 @@ def test_chain_takes_the_printed_doi_first(finders):
 ])
 def test_chain_order_without_the_printed_doi(finders, hit, strategy):
     answers, calls = finders
-    answers[hit] = "10.1/hit"
-    assert find_entry_doi(AUTHOR_YEAR, use_printed=False) == ("10.1/hit", strategy)
+    answers[hit] = "10.5555/hit"
+    assert find_entry_doi(AUTHOR_YEAR, use_printed=False) == ("10.5555/hit", strategy)
     order = ["find_doi_by_author_year", "find_doi_by_citation", "find_doi"]
     assert [c[0] for c in calls] == order[:order.index(hit) + 1]
 
@@ -517,8 +518,8 @@ FINDERS = ("find_doi_by_author_year", "find_doi_by_citation", "find_doi")
 def test_chain_goes_past_a_failed_strategy(finders):
     answers, calls = finders
     answers["find_doi_by_author_year"] = metrics.LookupFailed("OpenAlex paused")
-    answers["find_doi_by_citation"] = "10.1/hit"
-    assert find_entry_doi(AUTHOR_YEAR, use_printed=False) == ("10.1/hit", "crossref-biblio")
+    answers["find_doi_by_citation"] = "10.5555/hit"
+    assert find_entry_doi(AUTHOR_YEAR, use_printed=False) == ("10.5555/hit", "crossref-biblio")
 
 
 def test_chain_raises_when_every_strategy_fails(finders):
@@ -545,19 +546,19 @@ def test_chain_without_failure_or_hit_finds_nothing(finders):
 def test_chain_names_the_strategies_that_failed(finders):
     answers, calls = finders
     answers["find_doi_by_author_year"] = metrics.LookupFailed("OpenAlex paused")
-    answers["find_doi_by_citation"] = "10.1/hit"
+    answers["find_doi_by_citation"] = "10.5555/hit"
     failed = []
     assert find_entry_doi(AUTHOR_YEAR, use_printed=False, failed=failed) == \
-        ("10.1/hit", "crossref-biblio")
+        ("10.5555/hit", "crossref-biblio")
     assert failed == ["author-year"]
 
 
 def test_chain_names_no_strategy_when_none_failed(finders):
     answers, calls = finders
-    answers["find_doi"] = "10.1/hit"
+    answers["find_doi"] = "10.5555/hit"
     failed = []
     assert find_entry_doi(AUTHOR_YEAR, use_printed=False, failed=failed) == \
-        ("10.1/hit", "title-search")
+        ("10.5555/hit", "title-search")
     assert failed == []
 
 
@@ -573,19 +574,19 @@ def test_chain_names_every_failed_strategy_before_raising(finders):
 
 def test_live_find_says_whether_the_search_was_complete(finders):
     answers, calls = finders
-    answers["find_doi_by_citation"] = "10.1/hit"
+    answers["find_doi_by_citation"] = "10.5555/hit"
     entry = dict(AUTHOR_YEAR, doi=None)
-    assert Lookups.live().find(entry) == ("10.1/hit", "crossref-biblio", False)
+    assert Lookups.live().find(entry) == ("10.5555/hit", "crossref-biblio", False)
     answers["find_doi_by_author_year"] = metrics.LookupFailed("OpenAlex paused")
-    assert Lookups.live().find(entry) == ("10.1/hit", "crossref-biblio", True)
+    assert Lookups.live().find(entry) == ("10.5555/hit", "crossref-biblio", True)
 
 
 def test_incomplete_search_whose_hit_is_another_paper_is_unchecked(finders, sources):
     answers, calls = finders
     crossref, openalex, _ = sources
     answers["find_doi_by_author_year"] = metrics.LookupFailed("OpenAlex paused")
-    answers["find_doi_by_citation"] = "10.1/other"
-    openalex["10.1/other"] = OTHER
+    answers["find_doi_by_citation"] = "10.5555/other"
+    openalex["10.5555/other"] = OTHER
     r = check_entry(dict(AUTHOR_YEAR, doi=None), Lookups.live())
     assert r.verdict == "unchecked" and not is_problem(r)
     assert SEARCH_INCOMPLETE_BY_SEARCH in r.reason
@@ -615,21 +616,21 @@ def test_popover_resolves_through_the_chain_then_resolve_doi(finders, monkeypatc
                         lambda doi: resolved.append(doi) or {"doi": doi})
     resolve = V.PdfViewerWindow._resolve_reference_blocking  # self unused
     assert resolve(None, dict(E_DOI)) == {"doi": REC["doi"]}
-    answers["find_doi_by_citation"] = "10.1/hit"
-    assert resolve(None, dict(E_NODOI)) == {"doi": "10.1/hit"}
+    answers["find_doi_by_citation"] = "10.5555/hit"
+    assert resolve(None, dict(E_NODOI)) == {"doi": "10.5555/hit"}
     answers["find_doi_by_citation"] = None
     assert resolve(None, dict(E_NODOI)) is None
-    assert resolved == [REC["doi"], "10.1/hit"]
+    assert resolved == [REC["doi"], "10.5555/hit"]
 
 
 def test_check_refs_uses_the_shared_chain(finders):
     import check_refs
     answers, calls = finders
-    answers["find_doi_by_citation"] = "10.1/hit"
+    answers["find_doi_by_citation"] = "10.5555/hit"
     assert check_refs.resolve_doi_only(dict(AUTHOR_YEAR, doi=None)) == \
-        ("10.1/hit", "crossref-biblio")
+        ("10.5555/hit", "crossref-biblio")
     assert [c[0] for c in calls] == ["find_doi_by_author_year", "find_doi_by_citation"]
-    assert check_refs.resolve_doi_only(AUTHOR_YEAR) == ("10.1/printed", "entry-doi")
+    assert check_refs.resolve_doi_only(AUTHOR_YEAR) == ("10.5555/printed", "entry-doi")
 
 
 # --- Lookups.live: metrics wired in, strictly, with no network ------------
@@ -644,9 +645,9 @@ CROSSREF_MSG = {
     "issued": {"date-parts": [[2021, 7, 15]]},
     "volume": "596", "issue": "7873", "page": "583-589",
     "type": "journal-article",
-    "updated-by": [{"type": "retraction", "DOI": "10.1/RET",
+    "updated-by": [{"type": "retraction", "DOI": "10.5555/RET",
                     "updated": {"date-parts": [[2022, 3, 1]]}}],
-    "relation": {"is-preprint-of": [{"id-type": "doi", "id": "10.1/PUB"}]},
+    "relation": {"is-preprint-of": [{"id-type": "doi", "id": "10.5555/PUB"}]},
 }
 OPENALEX_WORK = dict(REC, openalex_id="W1", is_retracted=True, abstract="Text.",
                      type="article")
@@ -681,8 +682,8 @@ def test_live_record_asks_crossref_first(sources):
             rec["pages"]) == (REC["title"], 2021, "Nature", "596", "583-589")
     assert rec["authors"] == REC["authors"] and rec["first_author"] == "John Jumper"
     assert rec["crossmark"]["type"] == "retraction"
-    assert rec["crossmark"]["year"] == 2022 and rec["crossmark"]["doi"] == "10.1/ret"
-    assert rec["published_doi"] == "10.1/pub"
+    assert rec["crossmark"]["year"] == 2022 and rec["crossmark"]["doi"] == "10.5555/ret"
+    assert rec["published_doi"] == "10.5555/pub"
 
 
 def test_live_record_falls_back_to_openalex(sources):
@@ -695,7 +696,7 @@ def test_live_record_falls_back_to_openalex(sources):
 
 
 def test_live_record_none_when_neither_source_has_it(sources):
-    assert Lookups.live().record("10.1/nowhere") is None
+    assert Lookups.live().record("10.5555/nowhere") is None
 
 
 def test_live_record_normalises_a_url_doi(sources):
@@ -708,8 +709,8 @@ def test_live_check_of_a_crossref_record(sources):
     crossref, openalex, calls = sources
     crossref[REC["doi"]] = CROSSREF_MSG
     r = check_entry(E_DOI, Lookups.live())
-    assert r.verdict == "retracted" and r.retraction["doi"] == "10.1/ret"
-    assert r.published_doi == "10.1/pub" and r.differences == []
+    assert r.verdict == "retracted" and r.retraction["doi"] == "10.5555/ret"
+    assert r.published_doi == "10.5555/pub" and r.differences == []
 
 
 def test_live_registered_sends_a_bare_doi(monkeypatch):
@@ -725,23 +726,23 @@ def test_live_registered_sends_a_bare_doi(monkeypatch):
 
 def test_live_find_ignores_the_printed_doi(finders):
     answers, calls = finders
-    answers["find_doi_by_citation"] = "10.1/found"
-    assert Lookups.live().find(E_DOI) == ("10.1/found", "crossref-biblio", False)
+    answers["find_doi_by_citation"] = "10.5555/found"
+    assert Lookups.live().find(E_DOI) == ("10.5555/found", "crossref-biblio", False)
 
 
 def test_live_abstract_comes_from_openalex(sources):
     crossref, openalex, calls = sources
     openalex[REC["doi"]] = OPENALEX_WORK
     assert Lookups.live().abstract(REC["doi"]) == "Text."
-    assert Lookups.live().abstract("10.1/none") is None
+    assert Lookups.live().abstract("10.5555/none") is None
 
 
 def test_live_retracted_is_the_batch_lookup(monkeypatch):
     seen = []
     monkeypatch.setattr(metrics, "retracted_dois",
                         lambda dois: seen.append(list(dois)) or {REC["doi"]})
-    assert Lookups.live().retracted([REC["doi"], "10.1/x"]) == {REC["doi"]}
-    assert seen == [[REC["doi"], "10.1/x"]]
+    assert Lookups.live().retracted([REC["doi"], "10.5555/x"]) == {REC["doi"]}
+    assert seen == [[REC["doi"], "10.5555/x"]]
 
 
 @pytest.fixture
@@ -831,62 +832,66 @@ def test_sheldrick_truncated_doi_is_completed_by_a_later_strategy(sheldrick, mon
 
 
 def test_wrong_first_hit_then_the_paper_is_used():
+    # The wrong hit's numbers differ too: a titleless entry whose volume
+    # and first page agree is now a loose match under another first author
+    # (final review I2).
     e = {"n": 5, "text": TITLELESS, "doi": None}
-    r = check_entry(e, fake(records={"10.1/other": OTHER, REC["doi"]: REC},
-                            finds={TITLELESS: [("10.1/other", "author-year"),
+    other = dict(OTHER, volume="12", pages="1-10")
+    r = check_entry(e, fake(records={"10.5555/other": other, REC["doi"]: REC},
+                            finds={TITLELESS: [("10.5555/other", "author-year"),
                                                (REC["doi"], "crossref-biblio")]}))
     assert r.verdict == "ok-loose" and r.record["doi"] == REC["doi"]
     assert r.strategy == "crossref-biblio"
 
 
 def test_chain_used_up_gives_not_found_with_the_first_rejected_record():
-    third = dict(OTHER, doi="10.1/third", first_author="Bo Li", authors=["Bo Li"])
-    f = fake(records={"10.1/other": OTHER, "10.1/third": third},
-             finds={NUMBERED: [("10.1/other", "author-year"),
-                               ("10.1/third", "crossref-biblio")]})
+    third = dict(OTHER, doi="10.5555/third", first_author="Bo Li", authors=["Bo Li"])
+    f = fake(records={"10.5555/other": OTHER, "10.5555/third": third},
+             finds={NUMBERED: [("10.5555/other", "author-year"),
+                               ("10.5555/third", "crossref-biblio")]})
     r = check_entry(E_NODOI, f)
-    assert r.verdict == "not-found" and r.closest["doi"] == "10.1/other"
+    assert r.verdict == "not-found" and r.closest["doi"] == "10.5555/other"
     assert r.differences == ["surname Jones not printed"]
     assert r.strategy == "author-year"
     assert [c for c in f.calls if c[0] == "find"] == [("find", E_NODOI)] * 3
 
 
 def test_the_same_doi_from_two_strategies_is_fetched_once():
-    f = fake(records={"10.1/other": OTHER},
-             finds={NUMBERED: [("10.1/other", "author-year"),
-                               ("10.1/OTHER", "crossref-biblio")]})
+    f = fake(records={"10.5555/other": OTHER},
+             finds={NUMBERED: [("10.5555/other", "author-year"),
+                               ("10.5555/OTHER", "crossref-biblio")]})
     r = check_entry(E_NODOI, f)
     assert r.verdict == "not-found"
-    assert [c for c in f.calls if c[0] == "record"] == [("record", "10.1/other")]
+    assert [c for c in f.calls if c[0] == "record"] == [("record", "10.5555/other")]
 
 
 @pytest.mark.parametrize("rest", [
     [metrics.LookupFailed("OpenAlex paused")],          # resumed chain raises
-    [("10.1/third", "title-search", True)],             # resumed chain was cut short
+    [("10.5555/third", "title-search", True)],             # resumed chain was cut short
 ])
 def test_a_failure_anywhere_in_the_resumed_chain_is_unchecked(rest):
-    third = dict(OTHER, doi="10.1/third")
+    third = dict(OTHER, doi="10.5555/third")
     r = check_entry(E_NODOI, fake(
-        records={"10.1/other": OTHER, "10.1/third": third},
-        finds={NUMBERED: [("10.1/other", "author-year")] + rest}))
+        records={"10.5555/other": OTHER, "10.5555/third": third},
+        finds={NUMBERED: [("10.5555/other", "author-year")] + rest}))
     assert r.verdict == "unchecked" and SEARCH_INCOMPLETE_BY_SEARCH in r.reason
 
 
 def test_an_early_failure_is_remembered_when_the_chain_is_used_up():
     r = check_entry(E_NODOI, fake(
-        records={"10.1/other": OTHER},
-        finds={NUMBERED: [("10.1/other", "crossref-biblio", True)]}))
+        records={"10.5555/other": OTHER},
+        finds={NUMBERED: [("10.5555/other", "crossref-biblio", True)]}))
     assert r.verdict == "unchecked"
 
 
 def test_a_failed_record_does_not_stop_the_walk():
     f = fake(records={REC["doi"]: REC},
-             finds={NUMBERED: [("10.1/down", "author-year"),
+             finds={NUMBERED: [("10.5555/down", "author-year"),
                                (REC["doi"], "crossref-biblio")]})
     first = f.record
 
     def record(doi):
-        if doi == "10.1/down":
+        if doi == "10.5555/down":
             raise metrics.LookupFailed("down")
         return first(doi)
     f.record = record
@@ -897,27 +902,27 @@ def test_a_failed_record_does_not_stop_the_walk():
 def test_an_unreadable_hit_does_not_stop_the_walk():
     r = check_entry(E_NODOI, fake(
         records={REC["doi"]: REC},
-        finds={NUMBERED: [("10.1/gone", "author-year"), (REC["doi"], "title-search")]}))
+        finds={NUMBERED: [("10.5555/gone", "author-year"), (REC["doi"], "title-search")]}))
     assert r.verdict == "ok-exact" and r.strategy == "title-search"
 
 
 def test_intended_paper_found_after_a_wrong_hit():
-    e = dict(E_DOI, doi="10.1/other")
-    third = dict(OTHER, doi="10.1/third")
+    e = dict(E_DOI, doi="10.5555/other")
+    third = dict(OTHER, doi="10.5555/third")
     r = check_entry(e, fake(
-        records={"10.1/other": OTHER, "10.1/third": third, REC["doi"]: REC},
-        finds={NUMBERED: [("10.1/other", "author-year"), ("10.1/third", "crossref-biblio"),
+        records={"10.5555/other": OTHER, "10.5555/third": third, REC["doi"]: REC},
+        finds={NUMBERED: [("10.5555/other", "author-year"), ("10.5555/third", "crossref-biblio"),
                           (REC["doi"], "title-search")]}))
     assert r.verdict == "doi-elsewhere" and r.intended["doi"] == REC["doi"]
     assert SEARCH_INCOMPLETE not in r.reason
 
 
 def test_intended_search_failing_after_a_wrong_hit_says_so():
-    e = dict(E_DOI, doi="10.1/other")
-    third = dict(OTHER, doi="10.1/third")
+    e = dict(E_DOI, doi="10.5555/other")
+    third = dict(OTHER, doi="10.5555/third")
     r = check_entry(e, fake(
-        records={"10.1/other": OTHER, "10.1/third": third},
-        finds={NUMBERED: [("10.1/third", "author-year"),
+        records={"10.5555/other": OTHER, "10.5555/third": third},
+        finds={NUMBERED: [("10.5555/third", "author-year"),
                           metrics.LookupFailed("down")]}))
     assert r.verdict == "doi-elsewhere" and r.intended is None
     assert SEARCH_INCOMPLETE in r.reason
@@ -925,22 +930,22 @@ def test_intended_search_failing_after_a_wrong_hit_says_so():
 
 def test_truncated_doi_completed_after_a_hit_that_is_not_a_completion():
     f = fake(registered={TRUNCATED["doi"]: False},
-             records={"10.1/other": OTHER, REC["doi"]: REC},
-             finds={NUMBERED: [("10.1/other", "author-year"),
+             records={"10.5555/other": OTHER, REC["doi"]: REC},
+             finds={NUMBERED: [("10.5555/other", "author-year"),
                                (REC["doi"], "crossref-biblio")]})
     r = check_entry(TRUNCATED, f)
     assert r.verdict == "ok-loose" and _INCOMPLETE_DOI_TEXT in r.differences
-    assert ("record", "10.1/other") not in f.calls
+    assert ("record", "10.5555/other") not in f.calls
 
 
 def test_chain_resumes_after_a_strategy(finders):
     answers, calls = finders
     for name in FINDERS:
-        answers[name] = "10.1/" + name
+        answers[name] = "10.5555/" + name
     assert find_entry_doi(AUTHOR_YEAR, use_printed=False, after="author-year") == \
-        ("10.1/find_doi_by_citation", "crossref-biblio")
+        ("10.5555/find_doi_by_citation", "crossref-biblio")
     assert find_entry_doi(AUTHOR_YEAR, after="crossref-biblio") == \
-        ("10.1/find_doi", "title-search")
+        ("10.5555/find_doi", "title-search")
     assert find_entry_doi(AUTHOR_YEAR, after="title-search") == (None, None)
     assert [c[0] for c in calls] == ["find_doi_by_citation", "find_doi"]
 
@@ -959,9 +964,248 @@ def test_resumed_chain_raises_only_for_its_own_failures(finders):
 
 def test_live_find_resumes_after_a_strategy(finders):
     answers, calls = finders
-    answers["find_doi_by_author_year"] = "10.1/a"
-    answers["find_doi_by_citation"] = "10.1/b"
+    answers["find_doi_by_author_year"] = "10.5555/a"
+    answers["find_doi_by_citation"] = "10.5555/b"
     entry = dict(AUTHOR_YEAR, doi=None)
     assert Lookups.live().find(entry, after="author-year") == \
-        ("10.1/b", "crossref-biblio", False)
+        ("10.5555/b", "crossref-biblio", False)
     assert [c[0] for c in calls] == ["find_doi_by_citation"]
+
+
+# --- final review: what a printed DOI may send, and what it can be -------
+
+from alexandria.ref_check import (  # noqa: E402
+    CheckRun, RecordUnavailable, format_report)
+
+# What the parser made of a DOI with figure legends glued on (C2).
+LEGEND_DOI = ("10.1000/test.25figurelegendsfigure1.overallstructureofthesecret"
+              "complexdeterminedinthisconfidentialworkat2.1angstromresolution")
+
+
+@pytest.mark.parametrize("doi", [
+    LEGEND_DOI,                     # a run of 40+ letters, over 120 characters
+    "10.1000/" + "a1" * 60,         # over 120 characters
+    "10.1000/test.1" + "x" * 40,    # a run of 40 letters
+    "10.12/abc",                    # not a DOI's shape
+    "10.1000/abc def",
+    "doi 10.1000/abc",
+])
+def test_unreadable_printed_doi_is_never_sent(doi):
+    f = fake(records={REC["doi"]: REC},
+             finds={NUMBERED: (REC["doi"], "crossref-biblio")})
+    r = check_entry(dict(E_DOI, doi=doi), f)
+    assert [a for n, a in f.calls if n in ("record", "registered")] == [REC["doi"]]
+    assert [a.get("doi") for n, a in f.calls if n == "find"] == [None]
+    assert r.verdict == "ok-loose"
+    assert "printed DOI could not be read reliably" in r.differences
+    assert "could not be read reliably" in r.reason
+
+
+def test_readable_doi_shapes_are_used():
+    for doi in ("10.1000/test.25", "10.1107/S2059798319011471",
+                "10.1016/s0022-2836(05)80269-4", "10.48550/arxiv.2207.12657"):
+        f = fake(records={doi: dict(REC, doi=doi)})
+        check_entry(dict(E_DOI, doi=doi), f)
+        assert ("record", doi) in f.calls
+
+
+def test_unreadable_doi_found_nowhere_is_not_found_and_says_why():
+    r = check_entry(dict(E_DOI, doi=LEGEND_DOI), fake())
+    assert r.verdict == "not-found"
+    assert "could not be read reliably" in r.reason
+    line = format_report(CheckRun([r], True)).splitlines()[2]
+    assert line == ("[1] No matching record was found in Crossref or OpenAlex "
+                    "(the printed DOI could not be read reliably, so it was "
+                    "not used).")
+
+
+def test_unreadable_doi_on_a_book_is_not_checked_and_says_why():
+    e = {"n": 4, "text": "Drenth, J. (2007). Principles of Protein X-ray "
+                         "Crystallography. Springer, New York.", "doi": LEGEND_DOI}
+    f = fake()
+    r = check_entry(e, f)
+    assert r.verdict == "not-checked" and f.calls == []
+    assert "could not be read reliably" in r.reason
+
+
+def _finder_texts(f):
+    return [a["text"] for n, a in f.calls if n == "find"]
+
+
+def test_finder_text_stops_at_a_heading_after_the_reference():
+    tail = (" Figure legends Figure 1. Overall structure of the secret "
+            "complex determined in this confidential work.")
+    f = fake()
+    check_entry({"n": 25, "text": NUMBERED + tail, "doi": None}, f)
+    assert _finder_texts(f) == [NUMBERED]
+    f = fake()
+    check_entry({"n": 25, "text": NUMBERED + " Table 1. Data collection for "
+                 "the confidential crystal form.", "doi": None}, f)
+    assert _finder_texts(f) == [NUMBERED]
+
+
+@pytest.mark.parametrize("text", [
+    "Hahn, T. (2005). International Tables for Crystallography. Acta Cryst. "
+    "A61, 1-10.",
+    "Smith, J. (2020). Funding of science in Europe. Sci. Policy 12, 1-10.",
+    "Smith, J. (2020). Data availability statements in biology. "
+    "PLoS Biol. 18, e300.",
+])
+def test_finder_text_keeps_heading_words_inside_a_title(text):
+    f = fake()
+    check_entry({"n": 1, "text": text, "doi": None}, f)
+    assert _finder_texts(f) == [text]
+
+
+def test_finder_text_is_at_most_500_characters():
+    text = NUMBERED + " " + "unheaded words " * 60
+    f = fake()
+    check_entry({"n": 1, "text": text, "doi": None}, f)
+    assert _finder_texts(f) == [text[:500]]
+
+
+def test_doi_with_trailing_characters_is_loose_not_unregistered():
+    e = dict(E_DOI, doi=REC["doi"] + "64")      # a margin number glued on
+    r = check_entry(e, fake(registered={e["doi"]: False}, records={REC["doi"]: REC},
+                            finds={NUMBERED: (REC["doi"], "crossref-biblio")}))
+    assert r.verdict == "ok-loose"
+    assert "DOI printed or extracted with trailing characters" in r.differences
+    assert REC["doi"] in r.reason
+
+
+def test_trailing_characters_need_the_same_paper():
+    e = dict(E_DOI, doi="10.5555/other64")
+    r = check_entry(e, fake(records={"10.5555/other": OTHER},
+                            finds={NUMBERED: ("10.5555/other", "crossref-biblio")}))
+    assert r.verdict == "doi-not-found"
+
+
+def _openalex_unavailable(f):
+    def record(doi):
+        f.calls.append(("record", doi))
+        raise RecordUnavailable("OpenAlex paused (test)")
+    f.record = record
+    return f
+
+
+def test_openalex_paused_and_doi_unregistered_is_doi_not_found():
+    f = _openalex_unavailable(fake(registered={"10.5555/bogus": False}))
+    r = check_entry(dict(E_DOI, doi="10.5555/bogus"), f)
+    assert r.verdict == "doi-not-found"
+    assert f.calls.count(("registered", "10.5555/bogus")) == 1
+
+
+def test_openalex_paused_unregistered_and_search_incomplete_is_unchecked():
+    f = _openalex_unavailable(fake(
+        registered={"10.5555/bogus": False},
+        finds={NUMBERED: [metrics.LookupFailed("OpenAlex paused")]}))
+    assert check_entry(dict(E_DOI, doi="10.5555/bogus"), f).verdict == "unchecked"
+
+
+def test_openalex_paused_unregistered_but_cut_short_is_still_loose():
+    e = dict(E_DOI, doi=REC["doi"] + "64")
+    f = fake(registered={e["doi"]: False},
+             finds={NUMBERED: (REC["doi"], "crossref-biblio")})
+
+    def record(doi):
+        f.calls.append(("record", doi))
+        if doi == e["doi"]:
+            raise RecordUnavailable("OpenAlex paused (test)")
+        return REC
+    f.record = record
+    r = check_entry(e, f)
+    assert r.verdict == "ok-loose"
+
+
+def test_openalex_paused_and_doi_registered_is_unchecked_and_says_why():
+    f = _openalex_unavailable(fake(registered={"10.5555/known": True}))
+    r = check_entry(dict(E_DOI, doi="10.5555/known"), f)
+    assert r.verdict == "unchecked"
+    assert "registered" in r.reason and "could not be fetched" in r.reason
+
+
+def test_openalex_paused_and_doi_org_down_is_unchecked():
+    f = _openalex_unavailable(fake(fail={"registered"}))
+    assert check_entry(dict(E_DOI, doi="10.5555/x"), f).verdict == "unchecked"
+
+
+@pytest.mark.parametrize("registered,verdict", [(False, "doi-not-found"),
+                                                (True, "unchecked")])
+def test_live_record_asks_doi_org_when_openalex_cannot_be_asked(
+        sources, finders, monkeypatch, registered, verdict):
+    crossref, openalex, calls = sources
+
+    def paused(doi):
+        calls.append(("openalex", doi))
+        raise metrics.LookupFailed("OpenAlex paused")
+    monkeypatch.setattr(metrics, "fetch_work_by_doi", paused)
+    asked = []
+    monkeypatch.setattr(metrics, "doi_registered",
+                        lambda doi: asked.append(doi) or registered)
+    r = check_entry(dict(E_DOI, doi="10.5555/bogus"), Lookups.live())
+    assert r.verdict == verdict
+    assert calls == [("crossref", "10.5555/bogus"), ("openalex", "10.5555/bogus")]
+    assert asked == ["10.5555/bogus"]
+    if registered:
+        assert "could not be fetched" in r.reason
+
+
+def test_live_record_with_crossref_down_does_not_ask_doi_org(no_network,
+                                                             monkeypatch):
+    asked = []
+    monkeypatch.setattr(metrics, "doi_registered",
+                        lambda doi: asked.append(doi) or False)
+    with pytest.raises(metrics.LookupFailed):
+        Lookups.live().record(REC["doi"])
+    assert asked == []
+
+
+def test_openalex_only_retraction_says_so():
+    r = check_entry(E_DOI, fake(records={REC["doi"]: dict(REC, is_retracted=True)}))
+    assert r.verdict == "retracted"
+    assert r.retraction["source"] == "openalex"
+    assert r.reason == "The cited paper is marked as retracted in OpenAlex."
+    rec = dict(REC, crossmark={"type": "retraction", "label": "Retracted",
+                               "year": 2022, "doi": "10.5555/ret"})
+    r = check_entry(E_DOI, fake(records={REC["doi"]: rec}))
+    assert r.retraction["source"] == "crossref"
+    assert r.reason == "The cited paper was retracted in 2022 (notice: 10.5555/ret)."
+
+
+def test_loose_match_upgraded_to_retracted_keeps_its_differences():
+    e = {"n": 31, "text": "Jumper, J. et al. (2021). Nature 596, 583.", "doi": None}
+    rec = dict(REC, crossmark={"type": "retraction", "label": "Retracted",
+                               "year": 2022, "doi": "10.5555/ret"})
+    r = check_entry(e, fake(records={REC["doi"]: rec},
+                            finds={e["text"]: (REC["doi"], "author-year")}))
+    assert r.verdict == "retracted"
+    assert r.differences == [
+        "no title printed; matched on surname, year, volume, page"]
+
+
+# --- final review I3: only positive evidence of an article is searched ---
+
+@pytest.mark.parametrize("text", [
+    "Stryer, L. (1995). Biochemistry, 4th ed. New York: W. H. Freeman.",
+    "DeLano, W. L. (2002). The PyMOL Molecular Graphics System. DeLano "
+    "Scientific, San Carlos, CA.",
+    "R Core Team (2021). R: A language and environment for statistical "
+    "computing. R Foundation for Statistical Computing, Vienna, Austria.",
+    "Drenth, J. (2007). Principles of Protein X-ray Crystallography. "
+    "Springer, New York.",
+    "International Tables for Crystallography (2006). Vol. F. Dordrecht: "
+    "Kluwer.",
+])
+def test_books_and_software_are_not_checked_and_not_searched(text):
+    f = fake()
+    r = check_entry({"n": 1, "text": text, "doi": None}, f)
+    assert r.verdict == "not-checked" and f.calls == []
+
+
+def test_a_preprint_without_a_doi_is_searched():
+    text = ("Evans, R. et al. (2021). Protein complex prediction with "
+            "AlphaFold-Multimer. bioRxiv.")
+    f = fake()
+    r = check_entry({"n": 1, "text": text, "doi": None}, f)
+    assert [n for n, _ in f.calls] == ["find"]
+    assert r.verdict == "not-found"

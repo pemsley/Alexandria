@@ -48,11 +48,11 @@ def test_same_doi_on_two_entries_is_looked_up_once():
 
 
 def test_memo_keys_find_on_after():
-    wrong = dict(REC, title="Something else entirely", doi="10.1/wrong",
+    wrong = dict(REC, title="Something else entirely", doi="10.5555/wrong",
                  journal="Cell", year=1999, volume="1", pages="1-2",
                  authors=["Zed Zhou"], first_author="Zed Zhou")
-    f = fake(records={"10.1/wrong": wrong, REC["doi"]: REC},
-             finds={NUMBERED: [("10.1/wrong", "author-year"),
+    f = fake(records={"10.5555/wrong": wrong, REC["doi"]: REC},
+             finds={NUMBERED: [("10.5555/wrong", "author-year"),
                                (REC["doi"], "crossref-biblio")]})
     run = check_entries([E_NODOI], f)
     assert run.results[0].verdict in ("ok-exact", "ok-loose")
@@ -84,11 +84,11 @@ def test_batch_retraction_is_asked_once_with_every_doi():
 
 
 def test_doi_elsewhere_keeps_verdict_and_gains_retraction():
-    other = dict(REC, title="Quite another paper on soil", doi="10.1/other",
+    other = dict(REC, title="Quite another paper on soil", doi="10.5555/other",
                  authors=["Zed Zhou"], first_author="Zed Zhou", journal="Soil",
                  year=1990, volume="3", pages="9-10")
-    f = fake(records={"10.1/other": other}, retracted={"10.1/other"})
-    run = check_entries([dict(E_DOI, doi="10.1/other")], f)
+    f = fake(records={"10.5555/other": other}, retracted={"10.5555/other"})
+    run = check_entries([dict(E_DOI, doi="10.5555/other")], f)
     r = run.results[0]
     assert r.verdict == "doi-elsewhere" and r.retraction["of"] == "record"
 
@@ -143,7 +143,7 @@ def test_stop_mid_run_skips_the_retraction_pass():
 
 def test_find_that_ignores_after_cannot_loop_forever():
     f = fake(records={REC["doi"]: REC})
-    wrong = dict(REC, title="Something else entirely", doi="10.1/wrong",
+    wrong = dict(REC, title="Something else entirely", doi="10.5555/wrong",
                  journal="Cell", year=1999, volume="1", pages="1-2",
                  authors=["Zed Zhou"], first_author="Zed Zhou")
     f.record = lambda doi: wrong
@@ -153,7 +153,7 @@ def test_find_that_ignores_after_cannot_loop_forever():
         calls.append(after)
         if len(calls) > 10:
             raise AssertionError("the walk did not stop")
-        return "10.1/wrong", ("title-search", "author-year")[len(calls) % 2], False
+        return "10.5555/wrong", ("title-search", "author-year")[len(calls) % 2], False
     f.find = alternating
     assert check_entry(E_NODOI, f).verdict in VERDICTS
 
@@ -179,23 +179,23 @@ def test_unexpected_error_is_listed_apart_from_failed_lookups():
 
 
 @pytest.mark.parametrize("of,start", [
-    ("intended", "That paper was retracted in 2022 (notice: 10.1/n)."),
-    ("record", "The paper it resolves to was retracted in 2022 (notice: 10.1/n).")])
+    ("intended", "That paper was retracted in 2022 (notice: 10.5555/n)."),
+    ("record", "The paper it resolves to was retracted in 2022 (notice: 10.5555/n).")])
 def test_doi_elsewhere_report_says_the_paper_is_retracted(of, start):
-    r = res("doi-elsewhere", entry={"n": 3, "text": NUMBERED, "doi": "10.1/a"},
-            record=JONES, intended=_rec("10.1/i", "T", 2020, ["A B"]),
-            retraction={"label": "x", "year": 2022, "doi": "10.1/n",
+    r = res("doi-elsewhere", entry={"n": 3, "text": NUMBERED, "doi": "10.5555/a"},
+            record=JONES, intended=_rec("10.5555/i", "T", 2020, ["A B"]),
+            retraction={"label": "x", "year": 2022, "doi": "10.5555/n",
                         "type": "retraction", "of": of})
     assert start in format_report(CheckRun([r], True))
 
 
 def test_report_names_with_particles_and_commas():
-    rec = _rec("10.1/p", "T", 2021, ["Anna van der Berg", "Bo Li", "Cy Wu"])
-    r = res("doi-elsewhere", entry={"n": 3, "text": NUMBERED, "doi": "10.1/a"},
+    rec = _rec("10.5555/p", "T", 2021, ["Anna van der Berg", "Bo Li", "Cy Wu"])
+    r = res("doi-elsewhere", entry={"n": 3, "text": NUMBERED, "doi": "10.5555/a"},
             record=rec)
     assert "van der Berg et al. (2021)" in format_report(CheckRun([r], True))
-    rec = _rec("10.1/p", "T", 2021, ["Jumper, John"])
-    r = res("doi-elsewhere", entry={"n": 3, "text": NUMBERED, "doi": "10.1/a"},
+    rec = _rec("10.5555/p", "T", 2021, ["Jumper, John"])
+    r = res("doi-elsewhere", entry={"n": 3, "text": NUMBERED, "doi": "10.5555/a"},
             record=rec)
     assert "Jumper (2021)" in format_report(CheckRun([r], True))
 
@@ -203,11 +203,11 @@ def test_report_names_with_particles_and_commas():
 def test_unnamed_record_starts_a_sentence_in_capitals_only_there():
     ret = {"label": "x", "year": 2022, "doi": None, "type": "retraction",
            "of": "record"}
-    r = res("retracted", record={"doi": "10.1/p"}, retraction=ret)
+    r = res("retracted", record={"doi": "10.5555/p"}, retraction=ret)
     assert "[1] An unnamed record was retracted in 2022." in format_report(
         CheckRun([r], True))
-    r = res("doi-elsewhere", entry={"n": 3, "text": NUMBERED, "doi": "10.1/a"},
-            record={"doi": "10.1/p"})
+    r = res("doi-elsewhere", entry={"n": 3, "text": NUMBERED, "doi": "10.5555/a"},
+            record={"doi": "10.5555/p"})
     assert "resolves to an unnamed record," in format_report(CheckRun([r], True))
 
 
@@ -294,16 +294,16 @@ def test_report_singular_and_no_loose_clause():
 
 
 def test_report_doi_elsewhere_without_intended_omits_that_sentence():
-    r = res("doi-elsewhere", entry={"n": 3, "text": NUMBERED, "doi": "10.1/a"},
+    r = res("doi-elsewhere", entry={"n": 3, "text": NUMBERED, "doi": "10.5555/a"},
             record=JONES, intended=None)
     assert "appears to be" not in format_report(CheckRun([r], True))
 
 
 @pytest.mark.parametrize("typ,year,doi,expected", [
     ("withdrawal", 2022, None, "was withdrawn in 2022."),
-    ("partial_retraction", None, "10.1/n", "was partially retracted (notice: 10.1/n)."),
-    ("expression_of_concern", 2022, "10.1/n",
-     "has an expression of concern (2022; notice: 10.1/n)."),
+    ("partial_retraction", None, "10.5555/n", "was partially retracted (notice: 10.5555/n)."),
+    ("expression_of_concern", 2022, "10.5555/n",
+     "has an expression of concern (2022; notice: 10.5555/n)."),
     ("expression_of_concern", None, None, "has an expression of concern."),
     (None, None, None, "was retracted."),
 ])
@@ -321,3 +321,95 @@ def test_empty_run_says_no_list_was_read():
     assert format_report(CheckRun([], True)) == (
         "Reference check (0 references)\n\n"
         "No reference list could be read from this PDF.")
+
+
+# --- final review: retractions say how the paper was identified, and by whom
+
+LOOSE_RET = res("retracted", n=31, record=dict(WANG),
+                differences=["no title printed; matched on surname, year, "
+                             "volume, page"],
+                retraction={"label": "Retracted", "year": 2022,
+                            "doi": "10.1000/ret", "type": "retraction",
+                            "of": "record", "source": "crossref"})
+
+
+def test_report_gives_the_basis_of_a_loose_identification():
+    assert format_report(CheckRun([LOOSE_RET], True)).splitlines()[2] == (
+        "[31] Wang et al. (2020) was retracted in 2022 (notice: 10.1000/ret) "
+        "(matched to the printed reference on no title printed; matched on "
+        "surname, year, volume, page).")
+
+
+def test_report_of_an_openalex_only_retraction_says_so():
+    r = res("retracted", n=5, record=WANG, retraction={
+        "label": "Retracted", "year": None, "doi": None, "type": "retraction",
+        "of": "record", "source": "openalex"})
+    assert format_report(CheckRun([r], True)).splitlines()[2] == (
+        "[5] Wang et al. (2020) is marked as retracted in OpenAlex.")
+    r = res("doi-elsewhere", entry={"n": 3, "text": NUMBERED, "doi": "10.5555/a"},
+            record=JONES, retraction={"label": "Retracted", "year": None,
+                                      "doi": None, "type": None, "of": "record",
+                                      "source": "openalex"})
+    assert format_report(CheckRun([r], True)).splitlines()[2].endswith(
+        "The paper it resolves to is marked as retracted in OpenAlex.")
+
+
+def test_batch_retraction_is_openalex_and_worded_so():
+    run = check_entries([E_DOI], fake(records={REC["doi"]: REC},
+                                      retracted={REC["doi"]}))
+    r = run.results[0]
+    assert r.retraction["source"] == "openalex"
+    assert r.reason == "The cited paper is marked as retracted in OpenAlex."
+    assert format_report(run).splitlines()[2] == (
+        "[1] Jumper et al. (2021) is marked as retracted in OpenAlex.")
+
+
+def test_loose_search_hit_retracted_by_the_batch_keeps_its_basis():
+    e = {"n": 31, "text": "Jumper, J. et al. (2021). Nature 596, 583.", "doi": None}
+    run = check_entries([e], fake(records={REC["doi"]: REC},
+                                  finds={e["text"]: (REC["doi"], "author-year")},
+                                  retracted={REC["doi"]}))
+    assert run.results[0].differences == [
+        "no title printed; matched on surname, year, volume, page"]
+    assert format_report(run).splitlines()[2] == (
+        "[31] Jumper et al. (2021) is marked as retracted in OpenAlex "
+        "(matched to the printed reference on no title printed; matched on "
+        "surname, year, volume, page).")
+
+
+# --- labels for a retraction, shared by the pane and the command line -------
+
+from alexandria.ref_check import result_label  # noqa: E402
+
+
+@pytest.mark.parametrize("typ,label", [
+    ("retraction", "Retracted"), (None, "Retracted"),
+    ("withdrawal", "Withdrawn"), ("partial_retraction", "Partial retraction"),
+    ("expression_of_concern", "Concern")])
+def test_a_retracted_result_is_labelled_by_its_retraction(typ, label):
+    r = res("retracted", retraction={"type": typ, "of": "record"})
+    assert result_label(r) == label
+
+
+def test_other_results_are_labelled_by_their_verdict():
+    assert result_label(res("ok-loose")) == "Loose match"
+    assert result_label(res("doi-elsewhere", retraction={
+        "type": "expression_of_concern", "of": "record"})) == "DOI elsewhere"
+
+
+def test_command_line_rows_carry_label_and_differences(capsys):
+    import check_refs
+    check_refs.print_row(LOOSE_RET)
+    check_refs.print_row(res("ok-loose", n=6, differences=["year printed 2019, record 2020"]))
+    check_refs.print_row(res("ok-exact", n=7))
+    r = res("retracted", n=8, retraction={"type": "expression_of_concern",
+                                          "of": "record"})
+    check_refs.print_row(r)
+    out = capsys.readouterr().out.splitlines()
+    assert "RETRACTED" in out[0]
+    assert out[1].strip() == ("differences: no title printed; matched on "
+                              "surname, year, volume, page")
+    assert "LOOSE MATCH" in out[2]
+    assert out[3].strip() == "differences: year printed 2019, record 2020"
+    assert "EXACT" in out[4] and "CONCERN" in out[5]
+    assert len(out) == 6

@@ -17,7 +17,7 @@ import sys
 
 from alexandria import references_pdf, prefs
 from alexandria.ref_check import (
-    Lookups, check_entries, find_entry_doi, format_report)
+    Lookups, check_entries, find_entry_doi, format_report, result_label)
 
 
 def resolve_doi_only(entry):
@@ -28,14 +28,17 @@ def resolve_doi_only(entry):
 
 
 def print_row(result):
-    """One whole line per call: this runs on worker threads."""
+    """One write per call: this runs on worker threads. A loose or
+    retracted row is followed by what differed from the record."""
     e = result.entry
     doi = (result.record or {}).get("doi") or e.get("doi") or ""
     title = (result.record or {}).get("title") or ""
-    line = "[{:>3}] {:<14} {:<16} {:<34} {}".format(
-        e.get("n"), result.verdict.upper(), result.strategy or "", doi,
+    text = "[{:>3}] {:<18} {:<16} {:<34} {}\n".format(
+        e.get("n"), result_label(result).upper(), result.strategy or "", doi,
         title[:48])
-    sys.stdout.write(line + "\n")
+    if result.verdict in ("ok-loose", "retracted") and result.differences:
+        text += "      differences: {}\n".format("; ".join(result.differences))
+    sys.stdout.write(text)
     sys.stdout.flush()
 
 

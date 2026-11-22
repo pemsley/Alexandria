@@ -9,7 +9,7 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 
-from .importer import _title_found_in_text
+from .importer import _title_found_in_text, _title_token_set
 
 
 # --- Bibliography-entry → BibTeX-shaped record helpers -----------------
@@ -157,22 +157,35 @@ _YEAR_TOKEN_RE = re.compile(r"(?<!\d)(?:18|19|20)\d\d(?!\d)")
 # Vancouver authors ("Jumper J, Evans R") carry no period after the
 # initials, which _PERSONAL_AUTHOR_RE does not recognise.
 _VANCOUVER_AUTHOR_RE = re.compile(r"[A-Za-z]{2,}\s+[A-Z]{1,3}\s*[,.]")
+# "Surname, I." in any script (_PERSONAL_AUTHOR_RE is Latin-only).
+_ANY_SCRIPT_AUTHOR_RE = re.compile(r"[^\W\d_]{2,},\s*[^\W\d_]\.")
+# Letters NFKD does not decompose; folded to their usual transliteration.
+_FOLD = str.maketrans({
+    "ø": "o", "Ø": "O", "æ": "ae", "Æ": "AE",
+    "œ": "oe", "Œ": "OE", "ß": "ss", "ł": "l",
+    "Ł": "L", "đ": "d", "Đ": "D", "ı": "i",
+    "þ": "th", "Þ": "TH"})
+# A split "title" ending in volume and pages is a journal tail.
+_TITLE_TAIL_RE = re.compile(r"\s\d{1,4}\s*[,:]\s*[A-Za-z]?\d[\w–—\-]*\s*$")
+_NOT_LOWER = {"and", "et", "al"} | _PARTICLES
 
 
 def _strip_marks(text):
-    text = unicodedata.normalize("NFKD", text or "")
+    text = unicodedata.normalize("NFKD", (text or "").translate(_FOLD))
     return "".join(c for c in text if not unicodedata.combining(c))
 
 
-def _norm(text):
+def _norm(text, join_hyphens=True):
     """Comparison form: no diacritics, lowercase, no markup, hyphenation
-    joined, every non-alphanumeric run a single space."""
+    joined, every non-alphanumeric run a single space. With
+    join_hyphens=False a hyphen broken across lines stays a word break
+    (the line-break fell at a real hyphen, as in "Cryo-\\nEM")."""
     text = _strip_marks(text)
     text = re.sub(r"<[^>]*>", "", text)
-    text = re.sub(r"-[ \t]*\n\s*", "", text)
-    text = re.sub(r"(?<=\w)-[ \t]+(?=\w)", "", text)
-    text = re.sub(r"[^0-9a-z]+", " ", text.lower())
-    return text.strip()
+    if join_hyphens:
+        text = re.sub(r"-[ \t]*\n\s*", "", text)
+        text = re.sub(r"(?<=\w)-[ \t]+(?=\w)", "", text)
+    return re.sub(r"[\W_]+", " ", text.lower()).strip()
 
 
 def _record_surname(first_author):
@@ -196,8 +209,10 @@ def _contains_phrase(haystack_norm, phrase_norm):
 
 def _authors_are_personal(entry_text, authors_str):
     head = authors_str if authors_str is not None else entry_text[:120]
-    head = _strip_marks(head)
-    return _looks_personal(head) or bool(_VANCOUVER_AUTHOR_RE.search(head))
+    folded = _strip_marks(head)
+    return (_looks_personal(folded)
+            or bool(_VANCOUVER_AUTHOR_RE.search(folded))
+            or bool(_ANY_SCRIPT_AUTHOR_RE.search(head)))
 
 
 def _first_page(pages):
@@ -205,97 +220,144 @@ def _first_page(pages):
 
 
 def _standalone_number(number, text):
-    return bool(re.search(r"(?<![\w])" + re.escape(number) + r"(?![\w])", text))
+    """The number as its own digit run: "66" is found in "D66" and "66,"."""
+    return bool(re.search(r"(?<!\d)" + re.escape(number) + r"(?!\d)", text))
+
+
+def _plausible_title(title):
+    """Is this split-out segment a printed title, not a journal tail or
+    an author fragment? Titles are several words, at least one of them
+    a lowercase-initial content word ("of", "with", "structure")."""
+    title = (title or "").strip()
+    if not title or _TITLE_TAIL_RE.search(title):
+        return False
+    words = title.split()
+    if len(words) < 3:
+        return False
+    return any(w[:1].islower() and w not in _NOT_LOWER for w in words)
+
+
+def _word_count_text(text):
+    return re.findall(r"[\w']+", text.lower())
+
+
+def _title_words_matching(title, entry_text):
+    tokens = _title_token_set(title)
+    haystack = set(_word_count_text(entry_text))
+    return sum(1 for t in tokens if t in haystack), len(tokens)
 
 
 def same_paper(entry_text, record, printed_doi=None, found_by_search=False):
     """Judge whether `record` is the paper `entry_text` prints.
 
     `same` is the lenient test; `exact` is true only when every printed
-    field agrees after normalisation alone. Whatever was accepted by a
-    lenient rule is listed in `differences`, so a loose match can never
-    pass for an exact one. A year more than one away from the record's
-    sets `year_differs` instead of failing the match."""
+    field agrees after normalisation alone. Whatever a lenient rule
+    accepted is listed in `differences`, so a loose match can never pass
+    for an exact one. Missing evidence gives a loose match, never
+    `same=False`; that needs something printed that disagrees with the
+    record (surname, title, or volume and page on a titleless entry).
+    A year more than one away from the record's sets `year_differs`
+    instead of failing the match. Volume and pages are not compared
+    when the entry prints a title: formats differ too much."""
     entry_text = entry_text or ""
     record = record or {}
     diffs = []
     entry_n = _norm(entry_text)
-    no = Match()
+
+    def no(reason):
+        return Match(differences=[reason])
 
     # Author: the record's first author's family name, as a whole phrase.
-    surname = _norm(_record_surname(record.get("first_author")
-                                    or (record.get("authors") or [""])[0]))
+    authors = record.get("authors") or [""]
+    surname_raw = _record_surname(record.get("first_author") or authors[0])
+    surname = _norm(surname_raw)
     authors_str, _y, split_title, _j = _split_entry_text(entry_text)
     if not surname or not _authors_are_personal(entry_text, authors_str):
         diffs.append("organisation as author")
     elif not _contains_phrase(entry_n, surname):
-        return no
+        return no("surname {} not printed".format(surname_raw))
+
+    # Year (judged first: the numbers rule below reports whether it held).
+    years = sorted({int(y) for y in _YEAR_TOKEN_RE.findall(entry_text)})
+    try:
+        rec_year = int(record.get("year")) if record.get("year") else None
+    except (TypeError, ValueError):
+        rec_year = None
+    year_diffs = []
+    year_differs = False
+    year_ok = False
+    if rec_year is None:
+        year_diffs.append("record has no year")
+    elif not years:
+        year_diffs.append("no year printed")
+    elif rec_year in years:
+        year_ok = True
+    else:
+        nearest = min(years, key=lambda y: (abs(y - rec_year), y))
+        year_ok = abs(nearest - rec_year) <= 1
+        year_differs = not year_ok
+        year_diffs.append("year printed {}, record {}".format(nearest, rec_year))
 
     # Title.
     rec_title = (record.get("title") or "").strip()
     title_n = _norm(rec_title)
-    exact_title = bool(title_n) and title_n in entry_n
-    # A "(year). Journal, vol, pages." entry parses its journal tail as
-    # the title; that is not a printed title.
     split_title = (split_title or "").strip()
-    if _VOLUME_RE.search(split_title):
-        split_title = ""
-    title_printed = bool(rec_title) and (bool(split_title) or exact_title)
-    if title_printed:
-        if not exact_title:
-            if not _title_found_in_text(rec_title, entry_text):
-                return no
-            diffs.append("title printed differently from record")
+    titled = _plausible_title(split_title)
+    # A title that can be told apart from the printed tail only when the
+    # parse produced something; None means the entry did not parse at all.
+    unparsed = authors_str is None and not split_title
+    numbers_decide = False
+    if not title_n:
+        diffs.append("record has no title")
+        numbers_decide = True
     else:
+        found_variant = None
+        for join in (True, False):
+            if _contains_phrase(_norm(entry_text, join), title_n):
+                found_variant = join
+                break
+        if found_variant is not None:
+            if titled:
+                split_n = _norm(split_title, found_variant)
+                if split_n != title_n and _contains_phrase(split_n, title_n):
+                    extra = len(split_n.split()) - len(title_n.split())
+                    diffs.append("title: {} extra word{} printed".format(
+                        extra, "" if extra == 1 else "s"))
+        elif _title_found_in_text(rec_title, entry_text):
+            hits, total = _title_words_matching(rec_title, entry_text)
+            diffs.append("title: {} of {} words match".format(hits, total))
+        elif titled:
+            return no("title not found in entry")
+        else:
+            numbers_decide = True
+            if unparsed:
+                diffs.append("title not found; matched on surname, year, "
+                             "volume, page")
+            elif found_by_search:
+                diffs.append("no title printed; matched on surname, year, "
+                             "volume, page")
+
+    # Entries that print no title (or whose title cannot be compared)
+    # are matched on volume and first page.
+    if numbers_decide:
         volume = str(record.get("volume") or "").strip()
         page = _first_page(record.get("pages"))
         if volume and page:
             if not (_standalone_number(volume, entry_text)
                     and _standalone_number(page, entry_text)):
-                return no
-            if found_by_search:
-                diffs.append("no title printed; matched on surname, "
-                             "year, volume, page")
+                return no("volume {} and page {} not printed".format(volume, page))
         else:
-            diffs.append("record has no volume or pages; "
-                         "matched on surname and year")
-
-    # Year.
-    years = sorted({int(y) for y in _YEAR_TOKEN_RE.findall(entry_text)})
-    rec_year = record.get("year")
-    try:
-        rec_year = int(rec_year) if rec_year else None
-    except (TypeError, ValueError):
-        rec_year = None
-    year_differs = False
-    weak_ident = (not title_printed
-                  and not (str(record.get("volume") or "").strip()
-                           and _first_page(record.get("pages"))))
-    if rec_year is None:
-        if weak_ident:
-            return no
-        diffs.append("record has no year")
-    elif not years:
-        if weak_ident:
-            return no
-        diffs.append("no year printed")
-    elif rec_year in years:
-        pass
-    else:
-        nearest = min(years, key=lambda y: (abs(y - rec_year), y))
-        if abs(nearest - rec_year) > 1:
-            if weak_ident:
-                return no
-            year_differs = True
-        diffs.append("year printed {}, record {}".format(nearest, rec_year))
+            diffs.append("record has no volume or pages; matched on surname "
+                         + ("and year" if year_ok else "only"))
+    diffs.extend(year_diffs)
 
     return Match(same=True, exact=not diffs, year_differs=year_differs,
                  differences=diffs)
 
 
 _NOT_ARTICLE_RE = re.compile(
-    r"thesis|dissertation|\bISBN|edited by|\(eds|eds\.\)"
-    r"|version\s*\d|github\.com|zenodo|available at|accessed",
+    r"\bthesis\b|dissertation|\bISBN|edited by|\(eds|eds\.\)"
+    r"|\bversion\s*\d|github\.com|zenodo|available at|accessed",
     re.IGNORECASE)
 _NOT_ARTICLE_CASE_RE = re.compile(r"\bPress\b")
 _URL_RE = re.compile(r"https?://|www\.", re.IGNORECASE)

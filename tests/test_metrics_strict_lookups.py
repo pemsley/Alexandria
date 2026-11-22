@@ -233,3 +233,19 @@ def test_retracted_dois_returns_normalised_retracted_only(monkeypatch):
 def test_retracted_dois_raises_on_failure(no_net):
     with pytest.raises(M.LookupFailed):
         M.retracted_dois(["10.1/a"])
+
+
+def test_retracted_dois_returns_callers_mixed_case_spelling(monkeypatch):
+    _patch(monkeypatch, lambda req: _Resp({"results": [
+        {"doi": "https://doi.org/10.1107/s0907444910007493",
+         "is_retracted": True}]}))
+    inp = "10.1107/S0907444910007493"
+    assert inp in M.retracted_dois([inp])
+
+
+def test_failed_sources_lookup_is_not_cached(monkeypatch, no_net):
+    monkeypatch.setattr(M, "_SOURCE_ID_CACHE", {})
+    assert M._resolve_journal_source_ids("J Mol Biol") == []
+    assert M._SOURCE_ID_CACHE == {}
+    with M.strict_lookups(), pytest.raises(M.LookupFailed):
+        M.find_doi_by_author_year("Smith", 2019, journal="J Mol Biol")

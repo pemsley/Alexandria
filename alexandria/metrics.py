@@ -2514,14 +2514,18 @@ def doi_registered(doi):
 
 
 def retracted_dois(dois):
-    """The subset of `dois` OpenAlex marks as retracted, normalised
-    like `_normalize_doi`. Queries in batches of 50. Raises
-    `LookupFailed` when a batch cannot be fetched."""
-    wanted = []
+    """The subset of `dois` OpenAlex marks as retracted, in the
+    caller's own spellings (after `_normalize_doi`), so `doi in
+    retracted_dois(dois)` holds whatever case the caller used. DOIs
+    are case-insensitive; matching is on the lower-cased form.
+    Queries in batches of 50. Raises `LookupFailed` when a batch
+    cannot be fetched."""
+    spellings = {}  # lower-cased DOI -> caller spellings
     for d in dois:
         n = _normalize_doi(d)
-        if n and n not in wanted:
-            wanted.append(n)
+        if n:
+            spellings.setdefault(n.lower(), set()).add(n)
+    wanted = list(spellings)
     out = set()
     for i in range(0, len(wanted), 50):
         batch = wanted[i:i + 50]
@@ -2542,7 +2546,7 @@ def retracted_dois(dois):
             if w.get("is_retracted"):
                 n = _normalize_doi(w.get("doi"))
                 if n:
-                    out.add(n)
+                    out |= spellings.get(n.lower(), set())
     return out
 
 
@@ -3071,6 +3075,7 @@ def _resolve_journal_source_ids(journal_name):
     queries = _expand_journal_abbreviations(journal_name)
     seen_ids = set()
     ids = []
+    failed = False
     for q in queries:
         q = re.sub(r"\W+", " ", q).strip()
         if not q:
@@ -3086,6 +3091,7 @@ def _resolve_journal_source_ids(journal_name):
                      "Accept": "application/json"},
             timeout=15)
         if data is None:
+            failed = True
             continue
         for s in (data.get("results") or []):
             oa_id = s.get("id") or ""
@@ -3101,7 +3107,10 @@ def _resolve_journal_source_ids(journal_name):
                 break
         if len(ids) >= 5:
             break
-    _SOURCE_ID_CACHE[key] = ids
+    # A failed request must not be remembered as "no sources", or a
+    # later strict lookup would read the gap as a real answer.
+    if not failed:
+        _SOURCE_ID_CACHE[key] = ids
     return ids
 
 

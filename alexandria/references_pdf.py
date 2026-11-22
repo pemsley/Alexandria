@@ -88,16 +88,43 @@ _END_HEADING_LINE_RE = re.compile(
 
 # A figure or table caption at the start of a line: "Figure 1.",
 # "Fig. 2:", "Figure S3 |", "Table 1 Data ...", "Extended Data Fig. 4".
+# It ends the list only in a line-numbered manuscript, whose legends and
+# tables follow the list: in a published paper a float can sit on a
+# page of the list, and the references go on after it.
 _CAPTION_LINE_RE = re.compile(
     r"^\s*(?:extended\s+data\s+)?(?:fig(?:ure)?\.?|table)\s*S?\d+[a-z]?\b",
     re.IGNORECASE)
 
 
 def _is_end_heading(text):
-    """True when the line `text` starts what follows a reference list."""
+    """True when the line `text` is a heading of what follows a
+    reference list (in any document)."""
     return bool(_END_HEADER_RE.match(text)
-                or _END_HEADING_LINE_RE.match(text)
-                or _CAPTION_LINE_RE.match(text))
+                or _END_HEADING_LINE_RE.match(text))
+
+
+def _list_goes_on(lines, j, edges):
+    """True when a reference marker continuing the list comes after
+    line `j` of `lines` (before any end heading): the next number after
+    the last one before `j`, or, in a list with no numbers, an
+    author-year entry at a column edge. So a reference whose wrapped
+    line happens to start "Table 2 of ..." does not end the list."""
+    last = None
+    for rec in lines[:j]:
+        m = _ENTRY_RE.match(rec[1])
+        if m:
+            last = int(m.group(1) or m.group(2))
+    for rec in lines[j + 1:]:
+        if _is_end_heading(rec[1]):
+            return False
+        if last is not None:
+            m = _ENTRY_RE.match(rec[1])
+            if m and int(m.group(1) or m.group(2)) == last + 1:
+                return True
+        elif (_AUTHOR_YEAR_ENTRY_RE.match(rec[1])
+              and any(abs(rec[2] - e) <= 10.0 for e in edges)):
+            return True
+    return False
 
 
 # A reference that runs on past this is not a reference: whatever was
@@ -688,7 +715,9 @@ def parse_bibliography(pdf_path):
 
     cutoff = len(candidate)
     for j, rec in enumerate(candidate):
-        if _is_end_heading(rec[1]):
+        if _is_end_heading(rec[1]) or (
+                manuscript and _CAPTION_LINE_RE.match(rec[1])
+                and not _list_goes_on(candidate, j, edges)):
             cutoff = j
             break
     bib = candidate[:cutoff]

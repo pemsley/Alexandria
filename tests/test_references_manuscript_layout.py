@@ -263,13 +263,92 @@ def test_heading_after_the_list_ends_it(tmp_path, heading):
     "Table 1. Data collection and refinement statistics.",
     "Table 2 Data collection and refinement statistics.",
 ])
-def test_caption_line_after_the_list_ends_it(tmp_path, caption):
-    pdf = _make_tail_pdf(tmp_path, [
-        caption, "The ligand density is shown in blue mesh at one sigma."])
+def test_caption_line_after_a_manuscripts_list_ends_it(tmp_path, caption):
+    """In a line-numbered manuscript the legends and tables follow the
+    list: a caption line with no reference after it ends it."""
+    pdf = _make_numbered_lines(tmp_path, _numbered_list_then([
+        caption, "The ligand density is shown in blue mesh at one sigma."]),
+        "caption.pdf")
     entries = R.parse_bibliography(pdf)
+    assert [e["n"] for e in entries] == [1, 2, 3, 4, 5]
     assert entries[-1]["doi"] == "10.1000/test.5"
     assert "secret" not in entries[-1]["text"]
     assert "ligand" not in entries[-1]["text"]
+
+
+def _published_list_with(float_lines, after=25, n_refs=40):
+    """A published-style list (no margin numbers): `n_refs` numbered
+    entries over two pages, with `float_lines` (a table float) set
+    between entry `after` and the next."""
+    lines = ["References"]
+    for n in range(1, n_refs + 1):
+        lines.append("%d. Smith, J. & Jones, K. (2019). Title number %d. "
+                     "J. Mol. Biol. 431, 100-110. https://doi.org/10.1000/"
+                     "test.%d" % (n, n, n))
+        if n == after:
+            lines.extend(float_lines)
+    return lines
+
+
+def _make_lines(tmp_path, lines, name, per_page=32):
+    import cairo
+    path = str(tmp_path / name)
+    surf = cairo.PDFSurface(path, 612, 792)
+    cr = cairo.Context(surf)
+    cr.select_font_face("serif")
+    cr.set_font_size(10)
+    y = 72.0
+    for text in lines:
+        if y > 72 + 20 * per_page:
+            cr.show_page()
+            y = 72.0
+        cr.move_to(72, y)
+        cr.show_text(text)
+        y += 20
+    cr.show_page()
+    surf.finish()
+    return path
+
+
+@pytest.mark.parametrize("caption", [
+    "Table 1: Data collection statistics for the crystal form.",
+    "Figure 3. Overall structure of the complex.",
+])
+def test_a_float_inside_a_published_list_does_not_end_it(tmp_path, caption):
+    """A table or figure float placed on a page of a published paper's
+    reference list: the references after it are still read."""
+    pdf = _make_lines(tmp_path, _published_list_with(
+        [caption, "Resolution 2.1 50.0", "Completeness 99.1 98.2"]),
+        "published.pdf")
+    entries = R.parse_bibliography(pdf)
+    assert [e["n"] for e in entries] == list(range(1, 41))
+    assert entries[25]["text"].startswith("Smith, J. & Jones, K. (2019). "
+                                          "Title number 26.")
+    assert entries[39]["doi"] == "10.1000/test.40"
+
+
+def test_a_reference_line_starting_table_n_keeps_the_list_going(tmp_path):
+    """Entry 5 wraps so that a line starts "Table 2 of ...": in a
+    manuscript and in a published paper the list goes on after it."""
+    lines = ["References"]
+    for n in range(1, 11):
+        if n == 5:
+            lines.append("5. Smith, J. & Jones, K. (2019). Title number 5, a "
+                         "reanalysis of")
+            lines.append("Table 2 of the companion paper. J. Mol. Biol. 431, "
+                         "100-110.")
+        else:
+            lines.append("%d. Smith, J. & Jones, K. (2019). Title number %d. "
+                         "J. Mol. Biol. 431, 100-110." % (n, n))
+    # Body text first, so that most margin numbers have two digits and
+    # the margin column is the numbers' left edge without a tie.
+    body = ["Body sentence %d of the manuscript under review." % i
+            for i in range(1, 10)]
+    for make in (lambda: _make_numbered_lines(tmp_path, body + lines, "ms.pdf"),
+                 lambda: _make_lines(tmp_path, lines, "pub.pdf")):
+        entries = R.parse_bibliography(make())
+        assert [e["n"] for e in entries] == list(range(1, 11))
+        assert "Table 2 of the companion paper" in entries[4]["text"]
 
 
 def test_wrapped_doi_is_not_joined_across_a_blank_line(tmp_path):

@@ -2,13 +2,17 @@
 
 The judgement behind checking a manuscript's reference list. No GTK
 here: the engine must run headless. Also home of the bibliography-entry
-parsing helpers the viewer's citation popover uses.
+parsing helpers and the DOI-finding chain the viewer's citation popover
+uses.
 """
 
+import functools
 import re
 import unicodedata
 from dataclasses import dataclass, field
+from typing import Callable
 
+from . import metrics
 from .importer import _title_found_in_text, _title_token_set
 
 
@@ -138,6 +142,49 @@ def _author_surnames(authors_str):
             continue
         out.append(first)
     return out
+
+
+def find_entry_doi(entry, use_printed=True):
+    """(doi, strategy) for a bibliography entry, or (None, None). The
+    one copy of the DOI-finding chain, shared by the viewer's citation
+    popover, `check_refs.py` and the reference check:
+
+    - "entry-doi": the DOI printed in the entry (skipped when
+      `use_printed` is False);
+    - "author-year": first-author surname + year + soft journal match,
+      for author-year styles with no title (Acta Cryst, IUCr);
+    - "crossref-biblio": Crossref's bibliographic matcher on the whole
+      entry text, surname-gated; handles most numbered / Vancouver /
+      Nature styles;
+    - "title-search": OpenAlex title search on the heuristic title /
+      author / year split of the entry, for what Crossref misses,
+      notably organisation-authored papers ("wwPDB Consortium ..."),
+      where the author gate is dropped (a group name never matches
+      the real author list) and title + journal + year carry it.
+
+    A hit is not evidence that it is the paper printed: the finders
+    accept weak matches. Never enters strict mode itself; inside
+    `metrics.strict_lookups()` a failed request raises `LookupFailed`."""
+    if use_printed and entry.get("doi"):
+        return entry["doi"], "entry-doi"
+    if entry.get("surname") and entry.get("year"):
+        doi = metrics.find_doi_by_author_year(
+            entry["surname"], entry["year"], journal=entry.get("journal"))
+        if doi:
+            return doi, "author-year"
+    text = entry.get("text") or ""
+    doi = metrics.find_doi_by_citation(text)
+    if doi:
+        return doi, "crossref-biblio"
+    authors_str, year, title, journal = _split_entry_text(text)
+    if title:
+        surnames = (_author_surnames(authors_str)
+                    if _looks_personal(authors_str) else [])
+        doi = metrics.find_doi(
+            title, year=year, author_names=surnames, journal=journal or None)
+        if doi:
+            return doi, "title-search"
+    return None, None
 
 
 # --- Is this record the paper the entry describes? ---------------------
@@ -662,3 +709,316 @@ def looks_like_article(entry_text):
     if _URL_RE.search(text) and not _VOLUME_RE.search(_URL_RE.split(text)[0]):
         return False
     return True
+
+
+# --- One entry to one verdict -------------------------------------------
+
+# Most severe first. The first five are problems, findings a referee
+# may report; the rest are not.
+VERDICTS = ("retracted", "doi-elsewhere", "doi-not-found", "not-found",
+            "details-differ", "unchecked", "ok-loose", "not-checked",
+            "ok-exact")
+PROBLEMS = VERDICTS[:5]
+
+# Crossmark update types that flag the paper they point at, and how the
+# reason says it. Corrections, errata and the like are not flagged.
+_WITHDRAWN = {"retraction": "was retracted",
+              "withdrawal": "was withdrawn",
+              "partial_retraction": "was partially retracted"}
+_CONCERN = "expression_of_concern"
+_INCOMPLETE_DOI = "DOI printed or extracted incompletely"
+# A word of two letters or more: an entry with none besides its links
+# prints nothing to compare a record with.
+_WORD_RE = re.compile(r"[^\W\d_]{2,}")
+
+
+@dataclass
+class Lookups:
+    """The network behind a check, injected so tests need none. Inside
+    `live()` a lookup that could not be completed raises
+    `metrics.LookupFailed`; it never reads as "nothing found"."""
+    record: Callable[[str], dict | None]       # DOI -> record, Crossref first then OpenAlex
+    find: Callable[[dict], tuple]              # entry -> (doi, strategy), printed DOI ignored
+    registered: Callable[[str], bool]          # doi.org
+    retracted: Callable[[list], set]           # batch, OpenAlex
+    abstract: Callable[[str], str | None]      # lazy, for the pane
+
+    @classmethod
+    def live(cls) -> "Lookups":
+        """Wired to `metrics`, every call inside `strict_lookups()`."""
+        return cls(record=_strict(_live_record),
+                   find=_strict(_live_find),
+                   registered=_strict(_live_registered),
+                   retracted=_strict(_live_retracted),
+                   abstract=_strict(_live_abstract))
+
+
+def _strict(lookup):
+    @functools.wraps(lookup)
+    def call(arg):
+        with metrics.strict_lookups():
+            return lookup(arg)
+    return call
+
+
+def _live_record(doi):
+    """One Crossref /works call gives the record, its most severe
+    Crossmark update and the preprint relation; OpenAlex is asked only
+    when Crossref has no record (DOIs registered elsewhere)."""
+    doi = metrics._normalize_doi(doi)
+    if not doi:
+        return None
+    msg = metrics._fetch_crossref_work_message(doi)
+    if msg:
+        return dict(metrics._work_from_crossref_message(msg, fallback_doi=doi),
+                    crossmark=metrics._crossmark_from_message(msg),
+                    published_doi=metrics.published_doi_from_message(msg),
+                    source="crossref")
+    work = metrics.fetch_work_by_doi(doi)
+    if work:
+        return dict(work, crossmark=None, published_doi=None,
+                    source="openalex")
+    return None
+
+
+def _live_find(entry):
+    return find_entry_doi(entry, use_printed=False)
+
+
+def _live_registered(doi):
+    doi = metrics._normalize_doi(doi)
+    if not doi:
+        # doi_registered would read an empty DOI as "not registered".
+        raise metrics.LookupFailed("no DOI to ask doi.org about")
+    return metrics.doi_registered(doi)
+
+
+def _live_retracted(dois):
+    return metrics.retracted_dois(list(dois))
+
+
+def _live_abstract(doi):
+    doi = metrics._normalize_doi(doi)
+    if not doi:
+        return None
+    return (metrics.fetch_work_by_doi(doi) or {}).get("abstract") or None
+
+
+@dataclass
+class RefResult:
+    entry: dict
+    verdict: str
+    record: dict | None = None        # what the printed DOI resolves to, or the match found
+    intended: dict | None = None      # doi-elsewhere: what was probably meant
+    closest: dict | None = None       # not-found: the near miss
+    differences: list = field(default_factory=list)
+    retraction: dict | None = None    # {"label", "year", "doi", "type", "of": "record" | "intended"}
+    published_doi: str | None = None  # preprint note
+    strategy: str | None = None
+    reason: str = ""                  # one factual sentence
+
+
+def is_problem(result):
+    return result.verdict in PROBLEMS
+
+
+def check_entry(entry, lookups):
+    """The verdict for one bibliography entry (one of VERDICTS).
+
+    A printed DOI is resolved and its record compared with the entry
+    (`same_paper`): the same paper is ok-exact, ok-loose or, with the
+    year off, details-differ; another paper is doi-elsewhere, with the
+    paper probably meant found by search. A DOI no source has is asked
+    of doi.org: registered elsewhere is not-checked, unregistered is
+    doi-not-found unless a search finds the same paper under a DOI the
+    printed one is the start of (cut short in print or extraction:
+    ok-loose). With no printed DOI, a journal article is searched for
+    and the hit compared the same way; no hit, or a hit that is
+    another paper, is not-found. An entry that prints nothing but its
+    DOI, or has no DOI and is not a journal article, is not-checked. A
+    retracted, withdrawn or concern-flagged match becomes retracted.
+
+    Every problem verdict rests on a completed lookup: one that failed
+    (`metrics.LookupFailed`) makes the entry unchecked, and anything
+    else uncertain is unchecked or ok-loose with the difference stated."""
+    try:
+        return _check(entry, lookups)
+    except metrics.LookupFailed as e:
+        return RefResult(entry, "unchecked", reason=(
+            "A lookup failed ({}), so this reference could not be "
+            "checked.".format(e)))
+
+
+def _check(entry, lookups):
+    text = entry.get("text") or ""
+    printed = (entry.get("doi") or "").strip()
+    if printed:
+        return _check_printed_doi(entry, text, printed, lookups)
+    if not looks_like_article(text):
+        return RefResult(entry, "not-checked", reason=(
+            "Not a journal article, so outside what Crossref and OpenAlex "
+            "cover."))
+    return _check_by_search(entry, text, lookups)
+
+
+def _check_printed_doi(entry, text, printed, lookups):
+    record = lookups.record(printed)
+    if record is None:
+        if lookups.registered(printed):
+            return RefResult(entry, "not-checked", strategy="entry-doi",
+                             reason=(
+                                 "The DOI given is registered outside "
+                                 "Crossref and OpenAlex, so it could not be "
+                                 "compared with the entry."))
+        return (_completed_doi(entry, text, printed, lookups)
+                or RefResult(entry, "doi-not-found", strategy="entry-doi",
+                             reason="The DOI given ({}) is not registered."
+                             .format(printed)))
+    if not _WORD_RE.search(_LINK_RE.sub(" ", text)):
+        # Parser debris such as a wrapped DOI line: nothing printed to
+        # find wrong, so no comparison can accuse it.
+        return RefResult(entry, "not-checked", record=record,
+                         strategy="entry-doi", reason=(
+                             "Only a DOI is printed, so there is nothing to "
+                             "compare its record with."))
+    match = same_paper(text, record, printed_doi=printed)
+    if match.same:
+        extra = []
+        if record.get("doi") and not _same_doi(record["doi"], printed):
+            extra.append("record's DOI is {}, not the DOI given".format(
+                record["doi"]))
+        return _matched(entry, record, match, "entry-doi", extra,
+                        "The DOI given resolves to this paper")
+    intended = _intended(entry, text, printed, record, lookups)
+    return RefResult(
+        entry, "doi-elsewhere", record=record, intended=intended,
+        differences=list(match.differences),
+        retraction=(_retraction(intended, "intended")
+                    or _retraction(record, "record")),
+        published_doi=(intended or {}).get("published_doi"),
+        strategy="entry-doi",
+        reason="The DOI given ({}) resolves to a different paper.".format(
+            printed))
+
+
+def _intended(entry, text, printed, record, lookups):
+    """The paper a DOI-elsewhere entry probably meant: the search hit,
+    kept only when it is the paper printed."""
+    doi, _strategy = lookups.find(entry)
+    if (not doi or _same_doi(doi, printed)
+            or _same_doi(doi, record.get("doi"))):
+        return None
+    candidate = lookups.record(doi)
+    if candidate and same_paper(text, candidate, found_by_search=True).same:
+        return candidate
+    return None
+
+
+def _completed_doi(entry, text, printed, lookups):
+    """An unregistered printed DOI that is the start of the DOI of the
+    paper a search finds was cut short in print or in extraction: a
+    loose match, not a DOI that does not exist. None when the search
+    does not bear that out."""
+    doi, strategy = lookups.find(entry)
+    if not _doi_extends(doi, printed):
+        return None
+    record = lookups.record(doi)
+    if record is None:
+        return RefResult(entry, "unchecked", strategy=strategy, reason=(
+            "The DOI given ({}) is not registered; a search found {}, "
+            "which starts with it, but its record could not be read."
+            .format(printed, doi)))
+    match = same_paper(text, record, found_by_search=True)
+    if not match.same:
+        return None
+    return _matched(entry, record, match, strategy, [_INCOMPLETE_DOI],
+                    "The DOI given is the start of {}, the DOI of this "
+                    "paper".format(doi))
+
+
+def _check_by_search(entry, text, lookups):
+    doi, strategy = lookups.find(entry)
+    if not doi:
+        return RefResult(entry, "not-found", reason=(
+            "No matching record was found in Crossref or OpenAlex."))
+    record = lookups.record(doi)
+    if record is None:
+        return RefResult(entry, "unchecked", strategy=strategy, reason=(
+            "A search found {}, but its record could not be read."
+            .format(doi)))
+    match = same_paper(text, record, found_by_search=True)
+    if match.same:
+        return _matched(entry, record, match, strategy, [],
+                        "Found by search ({})".format(strategy))
+    return RefResult(entry, "not-found", closest=record,
+                     differences=list(match.differences), strategy=strategy,
+                     reason="The closest record found ({}) is a different "
+                     "paper.".format(doi))
+
+
+def _matched(entry, record, match, strategy, extra, how):
+    """The verdict for an entry whose record is the paper printed.
+    `extra` are differences `same_paper` cannot see (the DOI itself);
+    `how` begins the reason ("The DOI given resolves to this paper")."""
+    differences = list(extra) + list(match.differences)
+    if match.year_differs:
+        verdict = "details-differ"
+        reason = "The year given does not match the record."
+    elif match.exact and not extra:
+        verdict, reason = "ok-exact", how + "; every printed detail agrees."
+    else:
+        verdict, reason = "ok-loose", how + "; the match is loose."
+    retraction = _retraction(record, "record")
+    if retraction:
+        verdict, reason = "retracted", _retraction_reason(retraction)
+    return RefResult(entry, verdict, record=record, differences=differences,
+                     retraction=retraction,
+                     published_doi=record.get("published_doi"),
+                     strategy=strategy, reason=reason)
+
+
+def _retraction(record, of):
+    """{"label", "year", "doi", "type", "of"} when `record` is retracted,
+    withdrawn or carries an expression of concern, else None. A
+    Crossref retraction notice says most (year, notice DOI); OpenAlex's
+    bare flag outranks a mere expression of concern."""
+    if not record:
+        return None
+    mark = record.get("crossmark") or {}
+    kind = mark.get("type")
+    if kind in _WITHDRAWN or (kind == _CONCERN
+                              and not record.get("is_retracted")):
+        return {"label": mark.get("label"), "year": mark.get("year"),
+                "doi": mark.get("doi"), "type": kind, "of": of}
+    if record.get("is_retracted"):
+        return {"label": "Retracted", "year": None, "doi": None,
+                "type": "retraction", "of": of}
+    return None
+
+
+def _retraction_reason(retraction):
+    year, notice = retraction.get("year"), retraction.get("doi")
+    if retraction["type"] == _CONCERN:
+        detail = []
+        if year:
+            detail.append(str(year))
+        if notice:
+            detail.append("notice: " + notice)
+        return "The cited paper has an expression of concern{}.".format(
+            " ({})".format("; ".join(detail)) if detail else "")
+    return "The cited paper {}{}{}.".format(
+        _WITHDRAWN[retraction["type"]],
+        " in {}".format(year) if year else "",
+        " (notice: {})".format(notice) if notice else "")
+
+
+def _same_doi(a, b):
+    a, b = metrics._normalize_doi(a), metrics._normalize_doi(b)
+    return bool(a and b) and a.lower() == b.lower()
+
+
+def _doi_extends(found, printed):
+    """True when `found` is `printed` with more characters after it."""
+    found, printed = metrics._normalize_doi(found), metrics._normalize_doi(printed)
+    return bool(found and printed) and len(found) > len(printed) \
+        and found.lower().startswith(printed.lower())

@@ -347,10 +347,11 @@ def _now_iso():
     return datetime.datetime.now().replace(microsecond=0).isoformat()
 
 
-# Bibliography-entry parsing lives in ref_check (headless); re-exported
-# here for the citation popover and for other importers of these names.
+# Bibliography-entry parsing and the DOI-finding chain live in ref_check
+# (headless); re-exported here for the citation popover and for other
+# importers of these names.
 from .ref_check import (_looks_personal, _split_entry_text,  # noqa: E402,F401
-                        _author_surnames)
+                        _author_surnames, find_entry_doi)
 
 
 def _build_br(entry, resolved):
@@ -2044,44 +2045,14 @@ class PdfViewerWindow(Gtk.Window):
                       popover, status, content, entry, resolved)
 
     def _resolve_reference_blocking(self, entry):
-        """Background-thread resolution. If the parsed entry already
-        has a DOI we go straight to OpenAlex by DOI; otherwise we
-        ask OpenAlex to resolve the entry by either:
-
-        - author-year search (Acta Cryst, IUCr, older crystallography
-          journals): the citation has no title, so we search by
-          first-author surname + year + a soft journal-name match.
-        - title-based search (numbered/Vancouver-style): the existing
-          `metrics.find_doi` path with the heuristic title/author/year
-          split of the entry text.
+        """Background-thread resolution. The entry's printed DOI if it
+        has one, else a DOI found by `ref_check.find_entry_doi`'s chain
+        (author-year search, Crossref's bibliographic matcher, then
+        title search), then its metadata.
 
         Returns the normalised metadata dict from
-        `metrics.fetch_work_by_doi`, or None if nothing matched."""
-        doi = entry.get("doi")
-        if not doi and entry.get("surname") and entry.get("year"):
-            doi = metrics.find_doi_by_author_year(
-                entry["surname"], entry["year"],
-                journal=entry.get("journal"))
-        if not doi:
-            # Crossref's bibliographic matcher handles most numbered /
-            # Vancouver / Nature styles and is surname-gated, so it's our
-            # first, most reliable pass.
-            doi = metrics.find_doi_by_citation(entry.get("text") or "")
-        if not doi:
-            # Title-search fallback for what Crossref misses — notably
-            # organisation-authored papers ("wwPDB Consortium …"), where
-            # Crossref returns a wrong same-topic paper. When the author
-            # is an organisation we drop find_doi's author gate (a group
-            # name never matches the real author list) and lean on
-            # title + journal + year instead.
-            authors_str, year, title, journal = _split_entry_text(
-                entry.get("text") or "")
-            if title:
-                surnames = (_author_surnames(authors_str)
-                            if _looks_personal(authors_str) else [])
-                doi = metrics.find_doi(
-                    title, year=year, author_names=surnames,
-                    journal=journal or None)
+        `metrics.resolve_doi`, or None if nothing matched."""
+        doi, _strategy = find_entry_doi(entry)
         if not doi:
             return None
         # OpenAlex first, Crossref fallback: when OpenAlex is rate-limited

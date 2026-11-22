@@ -17,37 +17,16 @@ import sys
 import time
 
 from alexandria import references_pdf, metrics, prefs
-from alexandria.viewer import (
-    _split_entry_text, _author_surnames, _looks_personal)
+from alexandria.ref_check import find_entry_doi
 
 
 def resolve_doi_only(entry):
     """The DOI-finding half of the viewer's resolution path, returning
-    (doi, path) so we can see which strategy hit. Mirrors the order in
-    viewer.PdfViewerWindow._resolve_reference_blocking; metadata is then
-    fetched separately via metrics.resolve_doi, exactly as the popover
-    does."""
-    doi = entry.get("doi")
-    if doi:
-        return doi, "entry-doi"
-    if entry.get("surname") and entry.get("year"):
-        doi = metrics.find_doi_by_author_year(
-            entry["surname"], entry["year"], journal=entry.get("journal"))
-        if doi:
-            return doi, "author-year"
-    doi = metrics.find_doi_by_citation(entry.get("text") or "")
-    if doi:
-        return doi, "crossref-biblio"
-    authors_str, year, title, journal = _split_entry_text(
-        entry.get("text") or "")
-    if title:
-        surnames = (_author_surnames(authors_str)
-                    if _looks_personal(authors_str) else [])
-        doi = metrics.find_doi(
-            title, year=year, author_names=surnames, journal=journal or None)
-        if doi:
-            return doi, "title-search"
-    return None, None
+    (doi, path) so we can see which strategy hit: the same chain
+    viewer.PdfViewerWindow._resolve_reference_blocking runs. Metadata
+    is then fetched separately via metrics.resolve_doi, exactly as the
+    popover does."""
+    return find_entry_doi(entry)
 
 
 def main(argv):

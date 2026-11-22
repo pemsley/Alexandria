@@ -32,9 +32,11 @@ def print_row(result):
     e = result.entry
     doi = (result.record or {}).get("doi") or e.get("doi") or ""
     title = (result.record or {}).get("title") or ""
-    print("[{:>3}] {:<14} {:<16} {:<34} {}".format(
+    line = "[{:>3}] {:<14} {:<16} {:<34} {}".format(
         e.get("n"), result.verdict.upper(), result.strategy or "", doi,
-        title[:48]), flush=True)
+        title[:48])
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
 
 
 def main(argv):

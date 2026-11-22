@@ -1169,8 +1169,8 @@ def _doi_extends(found, printed):
 # --- The whole list ------------------------------------------------------
 
 STOPPED_REASON = "Not checked: the check was stopped."
-_UNEXPECTED_REASON = ("An unexpected error stopped the check of this "
-                      "reference, so it could not be checked.")
+INTERNAL_ERROR_REASON = ("An internal error stopped the check of this "
+                         "reference, so it could not be checked.")
 # Verdicts a retraction found later turns into `retracted`; the rest
 # (doi-elsewhere) keep theirs and gain the retraction.
 _UPGRADED_BY_RETRACTION = ("ok-exact", "ok-loose", "details-differ")
@@ -1249,7 +1249,7 @@ def check_entries(entries, lookups, on_result=None, should_stop=lambda: False,
             result = check_entry(entries[i], memoised)
         except Exception:
             result = RefResult(entries[i], "unchecked",
-                               reason=_UNEXPECTED_REASON)
+                               reason=INTERNAL_ERROR_REASON)
         results[i] = result
         notify(result)
 
@@ -1261,7 +1261,9 @@ def check_entries(entries, lookups, on_result=None, should_stop=lambda: False,
         if results[i] is None:
             results[i] = RefResult(entry, "unchecked", reason=STOPPED_REASON)
     run = CheckRun(results, True)
-    if not stopped:
+    if stopped:
+        run.retraction_complete = False   # the batch pass never ran
+    else:
         _retraction_pass(run, lookups, notify)
     return run
 
@@ -1329,16 +1331,12 @@ def _short(title):
     return title[:_TITLE_CHARS] + "..." if len(title) > _TITLE_CHARS else title
 
 
-def _surname(name):
-    return (name or "").split()[-1] if (name or "").split() else ""
-
-
 def _describe(record, with_title=True):
     """'Jones et al. (2021), "A survey of ..."', whatever the record has."""
     authors = [a for a in (record.get("authors") or []) if a]
     if not authors and record.get("first_author"):
         authors = [record["first_author"]]
-    names = [_surname(a) for a in authors]
+    names = [_record_surname(a) for a in authors]
     if len(names) > 2:
         who = names[0] + " et al."
     else:
@@ -1351,10 +1349,15 @@ def _describe(record, with_title=True):
                      if p) or "an unnamed record"
 
 
-def _retraction_line(r):
+def _retraction_sentence(r, who=None):
+    """'<who> was retracted in 2022 (notice: ...).' for the paper the
+    retraction is of; a doi-elsewhere line passes its own subject."""
     ret = r.retraction
-    rec = r.intended if ret.get("of") == "intended" and r.intended else r.record
-    who = _describe(rec, with_title=False) if rec else "The cited paper"
+    if who is None:
+        rec = (r.intended if ret.get("of") == "intended" and r.intended
+               else r.record)
+        who = _describe(rec, with_title=False) if rec else "The cited paper"
+        who = who[:1].upper() + who[1:]
     year, notice = ret.get("year"), ret.get("doi")
     if ret.get("type") == _CONCERN:
         detail = "; ".join(p for p in (str(year) if year else "",
@@ -1371,13 +1374,17 @@ def _retraction_line(r):
 def _problem_line(r):
     printed = (r.entry.get("doi") or "").strip()
     if r.verdict == "retracted":
-        return _retraction_line(r)
+        return _retraction_sentence(r)
     if r.verdict == "doi-elsewhere":
         line = ("The DOI given ({}) resolves to {}, not to the paper cited."
                 .format(printed, _describe(r.record or {})))
         if r.intended and r.intended.get("doi"):
             line += " The cited paper appears to be {}.".format(
                 r.intended["doi"])
+        if r.retraction:
+            line += " {}".format(_retraction_sentence(r, (
+                "That paper" if r.retraction.get("of") == "intended"
+                else "The paper it resolves to")))
         return line
     if r.verdict == "doi-not-found":
         return "The DOI given ({}) is not registered.".format(printed)
@@ -1415,16 +1422,22 @@ def format_report(run):
             c["ok-loose"], "" if c["ok-loose"] == 1 else "es")
     lines = [head + ")", ""]
     if not problems:
-        lines.append("No problems found.")
+        clean = all(r.verdict in ("ok-exact", "ok-loose") for r in results)
+        lines.append("No problems found." if clean else
+                     "No problems found among the references checked.")
     lines += ["[{}] {}".format(r.entry.get("n"), _problem_line(r))
               for r in problems]
     failed = [r for r in results
-              if r.verdict == "unchecked" and r.reason != STOPPED_REASON]
+              if r.verdict == "unchecked"
+              and r.reason not in (STOPPED_REASON, INTERNAL_ERROR_REASON)]
+    broken = [r for r in results if r.reason == INTERNAL_ERROR_REASON]
     stopped = [r for r in results if r.reason == STOPPED_REASON]
     skipped = [r for r in results if r.verdict == "not-checked"]
     extra = []
     if failed:
         extra.append("Could not be checked (lookup failed): " + _numbers(failed))
+    if broken:
+        extra.append("Could not be checked (internal error): " + _numbers(broken))
     if stopped:
         extra.append("Not checked (the check was stopped): " + _numbers(stopped))
     if skipped:

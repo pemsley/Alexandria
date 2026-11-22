@@ -145,8 +145,73 @@ def test_find_that_ignores_after_cannot_loop_forever():
                  journal="Cell", year=1999, volume="1", pages="1-2",
                  authors=["Zed Zhou"], first_author="Zed Zhou")
     f.record = lambda doi: wrong
-    f.find = lambda entry, after=None: ("10.1/wrong", "author-year", False)
+    calls = []
+
+    def alternating(entry, after=None):
+        calls.append(after)
+        if len(calls) > 10:
+            raise AssertionError("the walk did not stop")
+        return "10.1/wrong", ("title-search", "author-year")[len(calls) % 2], False
+    f.find = alternating
     assert check_entry(E_NODOI, f).verdict in VERDICTS
+
+
+def test_stop_leaves_retraction_incomplete_and_the_report_says_so():
+    done = []
+    f = fake(records={REC["doi"]: REC}, retracted={REC["doi"]})
+    run = check_entries([E_DOI], f, should_stop=lambda: bool(done),
+                        on_result=done.append)
+    assert run.retraction_complete is False
+    assert "Crossref only" in format_report(run)
+
+
+def test_unexpected_error_is_listed_apart_from_failed_lookups():
+    f = fake(records={REC["doi"]: REC})
+    f.record = lambda doi: 1 / 0
+    run = check_entries([E_DOI], f)
+    text = format_report(run)
+    assert "Could not be checked (internal error): [1]" in text
+    assert "lookup failed" not in text
+
+
+@pytest.mark.parametrize("of,start", [
+    ("intended", "That paper was retracted in 2022 (notice: 10.1/n)."),
+    ("record", "The paper it resolves to was retracted in 2022 (notice: 10.1/n).")])
+def test_doi_elsewhere_report_says_the_paper_is_retracted(of, start):
+    r = res("doi-elsewhere", entry={"n": 3, "text": NUMBERED, "doi": "10.1/a"},
+            record=JONES, intended=_rec("10.1/i", "T", 2020, ["A B"]),
+            retraction={"label": "x", "year": 2022, "doi": "10.1/n",
+                        "type": "retraction", "of": of})
+    assert start in format_report(CheckRun([r], True))
+
+
+def test_report_names_with_particles_and_commas():
+    rec = _rec("10.1/p", "T", 2021, ["Anna van der Berg", "Bo Li", "Cy Wu"])
+    r = res("doi-elsewhere", entry={"n": 3, "text": NUMBERED, "doi": "10.1/a"},
+            record=rec)
+    assert "van der Berg et al. (2021)" in format_report(CheckRun([r], True))
+    rec = _rec("10.1/p", "T", 2021, ["Jumper, John"])
+    r = res("doi-elsewhere", entry={"n": 3, "text": NUMBERED, "doi": "10.1/a"},
+            record=rec)
+    assert "Jumper (2021)" in format_report(CheckRun([r], True))
+
+
+def test_unnamed_record_starts_a_sentence_in_capitals_only_there():
+    ret = {"label": "x", "year": 2022, "doi": None, "type": "retraction",
+           "of": "record"}
+    r = res("retracted", record={"doi": "10.1/p"}, retraction=ret)
+    assert "[1] An unnamed record was retracted in 2022." in format_report(
+        CheckRun([r], True))
+    r = res("doi-elsewhere", entry={"n": 3, "text": NUMBERED, "doi": "10.1/a"},
+            record={"doi": "10.1/p"})
+    assert "resolves to an unnamed record," in format_report(CheckRun([r], True))
+
+
+def test_no_problems_found_claims_less_when_some_were_not_checked():
+    text = format_report(CheckRun([res("ok-exact", n=1), res("unchecked", n=2)], True))
+    assert "No problems found among the references checked." in text
+    text = format_report(CheckRun([res("ok-exact", n=1), res("not-checked", n=2)], True))
+    assert "No problems found among the references checked." in text
 
 
 def test_counts_has_every_verdict():

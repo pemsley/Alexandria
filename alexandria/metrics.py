@@ -14,6 +14,7 @@ import urllib.parse
 import urllib.request
 from datetime import date
 
+from . import __version__
 from .identity import contact_email, user_agent
 
 # Empty when the user has set no contact address; every caller
@@ -400,8 +401,42 @@ class OpenAlexAuthRequired(OpenAlexUnavailable):
     reported every paper in the world as unknown, silently."""
 
 
+class LookupFailed(Exception):
+    """A lookup could not be completed (network down, quota pause,
+    server error), as opposed to completing and finding nothing.
+    Only raised inside `strict_lookups()`."""
+
+
+_strict = threading.local()
+
+
+class strict_lookups:
+    """Context manager: on this thread, `_http_get_json` raises
+    `LookupFailed` wherever it would return None for a reason other
+    than HTTP 404, so a failed lookup cannot be mistaken for "no such
+    paper". Thread-local; re-entrant; outside it nothing changes."""
+
+    def __enter__(self):
+        _strict.depth = getattr(_strict, "depth", 0) + 1
+        return self
+
+    def __exit__(self, *exc):
+        _strict.depth -= 1
+        return False
+
+
+def _failed(reason):
+    """The value `_http_get_json` gives for a failure that is not a
+    404: None normally, LookupFailed in strict mode."""
+    if getattr(_strict, "depth", 0) > 0:
+        raise LookupFailed(reason)
+    return None
+
+
 def _http_get_json(url, headers, timeout, raise_on_quota=False):
     """GET `url`, return parsed JSON dict, or None on persistent failure.
+    Inside `strict_lookups()` a failure other than HTTP 404 raises
+    `LookupFailed` instead of returning None.
 
     Retries on HTTP 429 (Retry-After honoured, capped) and 5xx
     (exponential backoff). All other errors return None immediately.
@@ -429,7 +464,7 @@ def _http_get_json(url, headers, timeout, raise_on_quota=False):
             raise OpenAlexQuotaExhausted(
                 "OpenAlex daily quota exhausted "
                 "(HTTP 429 — try again later)")
-        return None
+        return _failed("OpenAlex paused")
     attempt = 0
     is_oa_url = _is_openalex_url(url)
     is_cr_url = _is_crossref_url(url)
@@ -466,7 +501,7 @@ def _http_get_json(url, headers, timeout, raise_on_quota=False):
                 _note_openalex_auth_failure(e.code)
                 if raise_on_quota:
                     raise OpenAlexAuthRequired(_AUTH_MESSAGE)
-                return None
+                return _failed("HTTP {}".format(e.code))
             retry_ok = e.code == 429 or 500 <= e.code < 600
             if not retry_ok or attempt >= _HTTP_MAX_RETRIES:
                 if e.code == 429 and raise_on_quota:
@@ -479,7 +514,9 @@ def _http_get_json(url, headers, timeout, raise_on_quota=False):
                 # "no data" in the terminal too.
                 if (is_oa_url or is_cr_url) and e.code != 404:
                     _note_dead_end(url, e.code)
-                return None
+                if e.code == 404:
+                    return None
+                return _failed("HTTP {}".format(e.code))
             if e.code == 429:
                 ra = e.headers.get("Retry-After") if e.headers else None
                 try:
@@ -499,7 +536,7 @@ def _http_get_json(url, headers, timeout, raise_on_quota=False):
                         raise OpenAlexQuotaExhausted(
                             "OpenAlex daily quota exhausted "
                             "(HTTP 429 — try again later)")
-                    return None
+                    return _failed("OpenAlex rate-limited")
                 delay = min(max(delay, 0.5), _HTTP_RETRY_AFTER_CAP_SECONDS)
             else:
                 delay = _HTTP_BACKOFF_BASE * (2 ** attempt)
@@ -507,11 +544,11 @@ def _http_get_json(url, headers, timeout, raise_on_quota=False):
             attempt += 1
         except (urllib.error.URLError, TimeoutError, OSError):
             if attempt >= _HTTP_MAX_RETRIES:
-                return None
+                return _failed("network error")
             time.sleep(_HTTP_BACKOFF_BASE * (2 ** attempt))
             attempt += 1
         except Exception:
-            return None
+            return _failed("unexpected error")
 
 
 # Drop OpenAlex concepts below this confidence score. 0.4 keeps the
@@ -2351,6 +2388,10 @@ def fetch_work_by_doi(doi):
         "citations": data.get("cited_by_count") or 0,
         "is_oa": bool(open_access.get("is_oa")),
         "oa_url": best_oa.get("pdf_url") or best_oa.get("landing_page_url"),
+        "is_retracted": bool(data.get("is_retracted")),
+        "abstract": _reconstruct_abstract(
+            data.get("abstract_inverted_index")),
+        "type": data.get("type"),
         **biblio_from_openalex(data),
     }
 
@@ -2441,7 +2482,68 @@ def _work_from_crossref_message(msg, fallback_doi=None):
         "citations": 0,
         "is_oa": False,
         "oa_url": None,
+        "is_retracted": None,
+        "abstract": None,
+        "type": msg.get("type"),
     }
+
+
+def doi_registered(doi):
+    """True when doi.org's handle service knows `doi`, False when it
+    does not (HTTP 404 / responseCode 100). Raises `LookupFailed` for
+    anything else, so a dead network is never read as "unregistered".
+
+    Sends only the DOI, with a User-Agent that carries no contact
+    address."""
+    url = ("https://doi.org/api/handles/"
+           + urllib.parse.quote(doi.strip(), safe=""))
+    with strict_lookups():
+        data = _http_get_json(
+            url,
+            headers={"User-Agent": "alexandria/{}".format(__version__),
+                     "Accept": "application/json"},
+            timeout=15)
+    if data is None:
+        return False  # HTTP 404: the one non-failure empty answer
+    code = data.get("responseCode") if isinstance(data, dict) else None
+    if code == 1:
+        return True
+    if code == 100:
+        return False
+    raise LookupFailed("doi.org responseCode {!r}".format(code))
+
+
+def retracted_dois(dois):
+    """The subset of `dois` OpenAlex marks as retracted, normalised
+    like `_normalize_doi`. Queries in batches of 50. Raises
+    `LookupFailed` when a batch cannot be fetched."""
+    wanted = []
+    for d in dois:
+        n = _normalize_doi(d)
+        if n and n not in wanted:
+            wanted.append(n)
+    out = set()
+    for i in range(0, len(wanted), 50):
+        batch = wanted[i:i + 50]
+        url = ("https://api.openalex.org/works?filter=doi:"
+               + "|".join(urllib.parse.quote(d, safe="/") for d in batch)
+               + "&select=doi,is_retracted&per-page=50")
+        if OPENALEX_MAILTO:
+            url += "&mailto=" + urllib.parse.quote(OPENALEX_MAILTO)
+        with strict_lookups():
+            data = _http_get_json(
+                url,
+                headers={"User-Agent": OPENALEX_UA,
+                         "Accept": "application/json"},
+                timeout=20)
+        if data is None:
+            raise LookupFailed("OpenAlex returned no data (HTTP 404)")
+        for w in data.get("results") or []:
+            if w.get("is_retracted"):
+                n = _normalize_doi(w.get("doi"))
+                if n:
+                    out.add(n)
+    return out
 
 
 def resolve_doi(doi):
@@ -3401,6 +3503,25 @@ def _citation_candidate(w):
     }
 
 
+def published_doi_from_message(msg):
+    """The `is-preprint-of` DOI (lower-cased) in a Crossref message's
+    `relation`, or None. No network.
+
+    `is-preprint-of` carries the journal-published version.
+    `is-version-of` and `has-version` are more general (corrections,
+    dataset versions); we ignore them."""
+    rel = (msg or {}).get("relation") or {}
+    for entry in rel.get("is-preprint-of") or []:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("id-type") != "doi":
+            continue
+        target = (entry.get("id") or "").strip().lower()
+        if target:
+            return target
+    return None
+
+
 def _published_version_via_crossref_relation(preprint_doi):
     """Look up `preprint_doi` in CrossRef and walk `message.relation`
     for an `is-preprint-of` link. Returns a `find_published_version`-
@@ -3423,19 +3544,8 @@ def _published_version_via_crossref_relation(preprint_doi):
     if not data:
         return None
     msg = data.get("message") or {}
-    rel = msg.get("relation") or {}
-    # `is-preprint-of` carries the journal-published version we
-    # want. `is-version-of` and `has-version` are more general
-    # (corrections, dataset versions); we ignore them here.
-    candidates = rel.get("is-preprint-of") or []
-    for entry in candidates:
-        if not isinstance(entry, dict):
-            continue
-        if entry.get("id-type") != "doi":
-            continue
-        target = (entry.get("id") or "").strip().lower()
-        if not target:
-            continue
+    target = published_doi_from_message(msg)
+    if target:
         # Enrich via OpenAlex so the caller gets the same dict
         # shape it would from the OpenAlex title-search path
         # (journal name + OpenAlex Work ID).

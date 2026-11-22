@@ -1,6 +1,5 @@
 """check_entry: one bibliography entry to one verdict, lookups injected."""
 
-import inspect
 import urllib.error
 
 import pytest
@@ -623,10 +622,14 @@ def test_popover_resolves_through_the_chain_then_resolve_doi(finders, monkeypatc
     assert resolved == [REC["doi"], "10.1/hit"]
 
 
-def test_check_refs_uses_the_shared_chain():
+def test_check_refs_uses_the_shared_chain(finders):
     import check_refs
-    src = inspect.getsource(check_refs.resolve_doi_only)
-    assert "find_entry_doi" in src and "find_doi_by_citation" not in src
+    answers, calls = finders
+    answers["find_doi_by_citation"] = "10.1/hit"
+    assert check_refs.resolve_doi_only(dict(AUTHOR_YEAR, doi=None)) == \
+        ("10.1/hit", "crossref-biblio")
+    assert [c[0] for c in calls] == ["find_doi_by_author_year", "find_doi_by_citation"]
+    assert check_refs.resolve_doi_only(AUTHOR_YEAR) == ("10.1/printed", "entry-doi")
 
 
 # --- Lookups.live: metrics wired in, strictly, with no network ------------
@@ -771,3 +774,194 @@ def test_chain_with_the_network_down_is_quiet_for_the_popover(no_network):
     assert find_entry_doi(entry) == (None, None)
     with metrics.strict_lookups(), pytest.raises(metrics.LookupFailed):
         find_entry_doi(entry)
+
+
+# --- fix round 1: a rejected hit resumes the chain ------------------------
+
+SHELXT = "10.1107/S2053273314026370"   # Acta Cryst A71, 3-8 (2015)
+SHELXL = "10.1107/S2053229614024218"   # Acta Cryst C71, 3-8 (2015)
+SHELDRICK = {"n": 1, "text": "Sheldrick, G. M. (2015). Acta Cryst. C71, 3–8.",
+             "doi": None, "surname": "Sheldrick", "year": 2015,
+             "journal": "Acta Cryst. C"}
+
+
+def _sheldrick_msg(doi, title, journal):
+    return {"DOI": doi, "title": [title],
+            "author": [{"given": "George M.", "family": "Sheldrick"}],
+            "container-title": [journal],
+            "issued": {"date-parts": [[2015, 1, 1]]},
+            "volume": "71", "issue": "1", "page": "3-8",
+            "type": "journal-article"}
+
+
+@pytest.fixture
+def sheldrick(finders, sources):
+    """The reviewer's probe: author-year finds SHELXT (Acta A), Crossref's
+    matcher would find SHELXL (Acta C), the paper printed."""
+    answers, finder_calls = finders
+    crossref, openalex, source_calls = sources
+    crossref[SHELXT] = _sheldrick_msg(
+        SHELXT, "SHELXT - Integrated space-group and crystal-structure "
+        "determination", "Acta Crystallographica Section A Foundations and Advances")
+    crossref[SHELXL] = _sheldrick_msg(
+        SHELXL, "Crystal structure refinement with SHELXL",
+        "Acta Crystallographica Section C Structural Chemistry")
+    answers["find_doi_by_author_year"] = SHELXT
+    answers["find_doi_by_citation"] = SHELXL
+    return finder_calls, source_calls
+
+
+def test_sheldrick_wrong_author_year_hit_does_not_end_the_search(sheldrick):
+    finder_calls, source_calls = sheldrick
+    r = check_entry(SHELDRICK, Lookups.live())
+    assert r.verdict == "ok-loose" and r.record["doi"] == SHELXL
+    assert r.strategy == "crossref-biblio"
+    assert [c[0] for c in finder_calls] == ["find_doi_by_author_year",
+                                            "find_doi_by_citation"]
+
+
+def test_sheldrick_truncated_doi_is_completed_by_a_later_strategy(sheldrick, monkeypatch):
+    finder_calls, source_calls = sheldrick
+    monkeypatch.setattr(metrics, "doi_registered", lambda doi: False)
+    r = check_entry(dict(SHELDRICK, doi="10.1107/S20532296140"), Lookups.live())
+    assert r.verdict == "ok-loose" and r.record["doi"] == SHELXL
+    assert "DOI printed or extracted incompletely" in r.differences
+    # SHELXT does not start with the printed DOI: never fetched.
+    assert ("crossref", SHELXT) not in source_calls
+
+
+def test_wrong_first_hit_then_the_paper_is_used():
+    e = {"n": 5, "text": TITLELESS, "doi": None}
+    r = check_entry(e, fake(records={"10.1/other": OTHER, REC["doi"]: REC},
+                            finds={TITLELESS: [("10.1/other", "author-year"),
+                                               (REC["doi"], "crossref-biblio")]}))
+    assert r.verdict == "ok-loose" and r.record["doi"] == REC["doi"]
+    assert r.strategy == "crossref-biblio"
+
+
+def test_chain_used_up_gives_not_found_with_the_first_rejected_record():
+    third = dict(OTHER, doi="10.1/third", first_author="Bo Li", authors=["Bo Li"])
+    f = fake(records={"10.1/other": OTHER, "10.1/third": third},
+             finds={NUMBERED: [("10.1/other", "author-year"),
+                               ("10.1/third", "crossref-biblio")]})
+    r = check_entry(E_NODOI, f)
+    assert r.verdict == "not-found" and r.closest["doi"] == "10.1/other"
+    assert r.differences == ["surname Jones not printed"]
+    assert r.strategy == "author-year"
+    assert [c for c in f.calls if c[0] == "find"] == [("find", E_NODOI)] * 3
+
+
+def test_the_same_doi_from_two_strategies_is_fetched_once():
+    f = fake(records={"10.1/other": OTHER},
+             finds={NUMBERED: [("10.1/other", "author-year"),
+                               ("10.1/OTHER", "crossref-biblio")]})
+    r = check_entry(E_NODOI, f)
+    assert r.verdict == "not-found"
+    assert [c for c in f.calls if c[0] == "record"] == [("record", "10.1/other")]
+
+
+@pytest.mark.parametrize("rest", [
+    [metrics.LookupFailed("OpenAlex paused")],          # resumed chain raises
+    [("10.1/third", "title-search", True)],             # resumed chain was cut short
+])
+def test_a_failure_anywhere_in_the_resumed_chain_is_unchecked(rest):
+    third = dict(OTHER, doi="10.1/third")
+    r = check_entry(E_NODOI, fake(
+        records={"10.1/other": OTHER, "10.1/third": third},
+        finds={NUMBERED: [("10.1/other", "author-year")] + rest}))
+    assert r.verdict == "unchecked" and SEARCH_INCOMPLETE_BY_SEARCH in r.reason
+
+
+def test_an_early_failure_is_remembered_when_the_chain_is_used_up():
+    r = check_entry(E_NODOI, fake(
+        records={"10.1/other": OTHER},
+        finds={NUMBERED: [("10.1/other", "crossref-biblio", True)]}))
+    assert r.verdict == "unchecked"
+
+
+def test_a_failed_record_does_not_stop_the_walk():
+    f = fake(records={REC["doi"]: REC},
+             finds={NUMBERED: [("10.1/down", "author-year"),
+                               (REC["doi"], "crossref-biblio")]})
+    first = f.record
+
+    def record(doi):
+        if doi == "10.1/down":
+            raise metrics.LookupFailed("down")
+        return first(doi)
+    f.record = record
+    r = check_entry(E_NODOI, f)
+    assert r.verdict == "ok-exact" and r.strategy == "crossref-biblio"
+
+
+def test_an_unreadable_hit_does_not_stop_the_walk():
+    r = check_entry(E_NODOI, fake(
+        records={REC["doi"]: REC},
+        finds={NUMBERED: [("10.1/gone", "author-year"), (REC["doi"], "title-search")]}))
+    assert r.verdict == "ok-exact" and r.strategy == "title-search"
+
+
+def test_intended_paper_found_after_a_wrong_hit():
+    e = dict(E_DOI, doi="10.1/other")
+    third = dict(OTHER, doi="10.1/third")
+    r = check_entry(e, fake(
+        records={"10.1/other": OTHER, "10.1/third": third, REC["doi"]: REC},
+        finds={NUMBERED: [("10.1/other", "author-year"), ("10.1/third", "crossref-biblio"),
+                          (REC["doi"], "title-search")]}))
+    assert r.verdict == "doi-elsewhere" and r.intended["doi"] == REC["doi"]
+    assert SEARCH_INCOMPLETE not in r.reason
+
+
+def test_intended_search_failing_after_a_wrong_hit_says_so():
+    e = dict(E_DOI, doi="10.1/other")
+    third = dict(OTHER, doi="10.1/third")
+    r = check_entry(e, fake(
+        records={"10.1/other": OTHER, "10.1/third": third},
+        finds={NUMBERED: [("10.1/third", "author-year"),
+                          metrics.LookupFailed("down")]}))
+    assert r.verdict == "doi-elsewhere" and r.intended is None
+    assert SEARCH_INCOMPLETE in r.reason
+
+
+def test_truncated_doi_completed_after_a_hit_that_is_not_a_completion():
+    f = fake(registered={TRUNCATED["doi"]: False},
+             records={"10.1/other": OTHER, REC["doi"]: REC},
+             finds={NUMBERED: [("10.1/other", "author-year"),
+                               (REC["doi"], "crossref-biblio")]})
+    r = check_entry(TRUNCATED, f)
+    assert r.verdict == "ok-loose" and _INCOMPLETE_DOI_TEXT in r.differences
+    assert ("record", "10.1/other") not in f.calls
+
+
+def test_chain_resumes_after_a_strategy(finders):
+    answers, calls = finders
+    for name in FINDERS:
+        answers[name] = "10.1/" + name
+    assert find_entry_doi(AUTHOR_YEAR, use_printed=False, after="author-year") == \
+        ("10.1/find_doi_by_citation", "crossref-biblio")
+    assert find_entry_doi(AUTHOR_YEAR, after="crossref-biblio") == \
+        ("10.1/find_doi", "title-search")
+    assert find_entry_doi(AUTHOR_YEAR, after="title-search") == (None, None)
+    assert [c[0] for c in calls] == ["find_doi_by_citation", "find_doi"]
+
+
+def test_resumed_chain_raises_only_for_its_own_failures(finders):
+    answers, calls = finders
+    answers["find_doi_by_author_year"] = metrics.LookupFailed("OpenAlex paused")
+    failed = []
+    assert find_entry_doi(AUTHOR_YEAR, use_printed=False, after="author-year",
+                          failed=failed) == (None, None)
+    assert failed == []
+    answers["find_doi"] = metrics.LookupFailed("OpenAlex paused")
+    with pytest.raises(metrics.LookupFailed):
+        find_entry_doi(AUTHOR_YEAR, use_printed=False, after="crossref-biblio")
+
+
+def test_live_find_resumes_after_a_strategy(finders):
+    answers, calls = finders
+    answers["find_doi_by_author_year"] = "10.1/a"
+    answers["find_doi_by_citation"] = "10.1/b"
+    entry = dict(AUTHOR_YEAR, doi=None)
+    assert Lookups.live().find(entry, after="author-year") == \
+        ("10.1/b", "crossref-biblio", False)
+    assert [c[0] for c in calls] == ["find_doi_by_citation"]

@@ -144,7 +144,10 @@ def _author_surnames(authors_str):
     return out
 
 
-def find_entry_doi(entry, use_printed=True, failed=None):
+_STRATEGIES = ("entry-doi", "author-year", "crossref-biblio", "title-search")
+
+
+def find_entry_doi(entry, use_printed=True, failed=None, after=None):
     """(doi, strategy) for a bibliography entry, or (None, None). The
     one copy of the DOI-finding chain, shared by the viewer's citation
     popover, `check_refs.py` and the reference check:
@@ -171,8 +174,13 @@ def find_entry_doi(entry, use_printed=True, failed=None):
     would then rest on an incomplete search. Pass a list as `failed`
     to have the name of each strategy that failed appended to it: a
     hit found after a failure came from an incomplete search too.
-    Outside strict mode nothing raises."""
-    if use_printed and entry.get("doi"):
+    Outside strict mode nothing raises.
+
+    `after` names the last strategy already tried, for a caller that
+    rejected its hit: the chain resumes with the next strategy, and
+    raises only for failures among those it then runs."""
+    start = _STRATEGIES.index(after) + 1 if after else 0
+    if use_printed and entry.get("doi") and start == 0:
         return entry["doi"], "entry-doi"
     text = entry.get("text") or ""
     searches = []
@@ -184,6 +192,8 @@ def find_entry_doi(entry, use_printed=True, failed=None):
     searches.append(("title-search", lambda: _title_search(text)))
     failure = None
     for strategy, search in searches:
+        if _STRATEGIES.index(strategy) < start:
+            continue
         try:
             doi = search()
         except metrics.LookupFailed as e:
@@ -759,7 +769,7 @@ class Lookups:
     `live()` a lookup that could not be completed raises
     `metrics.LookupFailed`; it never reads as "nothing found"."""
     record: Callable[[str], dict | None]       # DOI -> record, Crossref first then OpenAlex
-    find: Callable[[dict], tuple]              # entry -> (doi, strategy, incomplete), printed DOI ignored
+    find: Callable[..., tuple]                 # (entry, after=None) -> (doi, strategy, incomplete), printed DOI ignored
     registered: Callable[[str], bool]          # doi.org
     retracted: Callable[[list], set]           # batch, OpenAlex
     abstract: Callable[[str], str | None]      # lazy, for the pane
@@ -776,9 +786,9 @@ class Lookups:
 
 def _strict(lookup):
     @functools.wraps(lookup)
-    def call(arg):
+    def call(*args, **kwargs):
         with metrics.strict_lookups():
-            return lookup(arg)
+            return lookup(*args, **kwargs)
     return call
 
 
@@ -802,11 +812,13 @@ def _live_record(doi):
     return None
 
 
-def _live_find(entry):
+def _live_find(entry, after=None):
     """(doi, strategy, incomplete): `incomplete` when a strategy failed
-    before one found the DOI (when none found one, the search raises)."""
+    before one found the DOI (when none found one, the search raises).
+    `after`: resume the chain after that strategy."""
     failed = []
-    doi, strategy = find_entry_doi(entry, use_printed=False, failed=failed)
+    doi, strategy = find_entry_doi(entry, use_printed=False, failed=failed,
+                                   after=after)
     return doi, strategy, bool(failed)
 
 
@@ -919,10 +931,7 @@ def _check_printed_doi(entry, text, printed, lookups):
                         "The DOI given resolves to this paper")
     # The record is positively another paper: that finding stands on its
     # own, so a failed search for the paper meant only leaves it unnamed.
-    try:
-        intended, undone = _intended(entry, text, printed, record, lookups)
-    except metrics.LookupFailed:
-        intended, undone = None, True
+    intended, undone = _intended(entry, text, printed, record, lookups)
     searched = ("; the search for the cited paper could not be completed"
                 if undone else "")
     return RefResult(
@@ -936,45 +945,103 @@ def _check_printed_doi(entry, text, printed, lookups):
             printed, searched))
 
 
+@dataclass
+class _Hit:
+    doi: str
+    strategy: str | None
+    record: dict | None = None
+    match: Match | None = None
+
+
+@dataclass
+class _Search:
+    """Where walking the finder chain for one entry ended."""
+    paper: _Hit | None = None       # the first hit that is the paper printed
+    closest: _Hit | None = None     # the first hit that is another paper
+    unreadable: _Hit | None = None  # the first hit whose record was None
+    incomplete: bool = False        # a lookup failed along the way
+
+
+def _search(entry, text, lookups, judged=(), wanted=None):
+    """Walk the finder chain until a hit is the paper printed or the
+    chain is used up. A finder's first hit is weak evidence, so a hit
+    that is another paper (or cannot be read) does not end the search:
+    `find` resumes after its strategy. Each DOI is fetched and judged
+    once; `judged` holds DOIs already compared, and a hit for which
+    `wanted(doi)` is false is passed over unfetched. A failed lookup,
+    by a finder or for a hit's record, marks the search incomplete and
+    the walk goes on."""
+    out = _Search()
+    seen = {d.lower() for d in map(metrics._normalize_doi, judged) if d}
+    after = None
+    while True:
+        try:
+            doi, strategy, incomplete = lookups.find(entry, after=after)
+        except metrics.LookupFailed:
+            out.incomplete = True
+            return out
+        out.incomplete = out.incomplete or bool(incomplete)
+        if not doi:
+            return out
+        key = (metrics._normalize_doi(doi) or doi).lower()
+        if key not in seen and (wanted is None or wanted(doi)):
+            seen.add(key)
+            hit = _Hit(doi, strategy)
+            try:
+                hit.record = lookups.record(doi)
+            except metrics.LookupFailed:
+                out.incomplete = True
+            else:
+                if hit.record is None:
+                    out.unreadable = out.unreadable or hit
+                else:
+                    hit.match = same_paper(text, hit.record,
+                                           found_by_search=True)
+                    if hit.match.same:
+                        out.paper = hit
+                        return out
+                    out.closest = out.closest or hit
+        if not strategy or strategy == after:
+            return out   # nothing to resume after
+        after = strategy
+
+
 def _intended(entry, text, printed, record, lookups):
     """(paper, undone) for a DOI-elsewhere entry. `paper` is what it
-    probably meant: the search hit, kept only when it is the paper
-    printed, from a complete search or not. `undone` is True when no
-    such paper was found and the search was incomplete, so a failed
-    strategy may have missed it."""
-    doi, _strategy, incomplete = lookups.find(entry)
-    candidate = None
-    if (doi and not _same_doi(doi, printed)
-            and not _same_doi(doi, record.get("doi"))):
-        candidate = lookups.record(doi)
-    if candidate and same_paper(text, candidate, found_by_search=True).same:
-        return candidate, False
-    return None, bool(incomplete)
+    probably meant: a search hit that is the paper printed, from a
+    complete search or not. `undone` is True when no such paper was
+    found and the search was incomplete or a hit could not be read, so
+    the paper may have been missed."""
+    found = _search(entry, text, lookups, judged=(printed, record.get("doi")))
+    if found.paper:
+        return found.paper.record, False
+    return None, found.incomplete or found.unreadable is not None
 
 
 def _completed_doi(entry, text, printed, lookups):
     """An unregistered printed DOI that is the start of the DOI of the
     paper a search finds was cut short in print or in extraction: a
-    loose match, not a DOI that does not exist. None when a complete
-    search does not bear that out; unchecked when an incomplete one
-    does not, since a failed strategy may have found the paper."""
-    doi, strategy, incomplete = lookups.find(entry)
-    if _doi_extends(doi, printed):
-        record = lookups.record(doi)
-        if record is None:
-            return RefResult(entry, "unchecked", strategy=strategy, reason=(
+    loose match, not a DOI that does not exist. Only hits that start
+    with the printed DOI are fetched. None when a complete search does
+    not bear that out; unchecked when an incomplete one does not, or a
+    completion could not be read."""
+    found = _search(entry, text, lookups,
+                    wanted=lambda doi: _doi_extends(doi, printed))
+    if found.paper:
+        hit = found.paper
+        return _matched(entry, hit.record, hit.match, hit.strategy,
+                        [_INCOMPLETE_DOI], "The DOI given is the start of "
+                        "{}, the DOI of this paper".format(hit.doi))
+    if found.unreadable:
+        return RefResult(
+            entry, "unchecked", strategy=found.unreadable.strategy, reason=(
                 "The DOI given ({}) is not registered; {}a search found {}, "
                 "which starts with it, but its record could not be read."
                 .format(printed,
                         "the search could not be completed, and "
-                        if incomplete else "", doi)))
-        match = same_paper(text, record, found_by_search=True)
-        if match.same:
-            return _matched(entry, record, match, strategy, [_INCOMPLETE_DOI],
-                            "The DOI given is the start of {}, the DOI of "
-                            "this paper".format(doi))
-    if incomplete:
-        return RefResult(entry, "unchecked", strategy=strategy, reason=(
+                        if found.incomplete else "", found.unreadable.doi)))
+    if found.incomplete:
+        return RefResult(entry, "unchecked", reason=(
             "The DOI given ({}) is not registered, but the search could not "
             "be completed, so it may still be the start of a real DOI."
             .format(printed)))
@@ -983,36 +1050,39 @@ def _completed_doi(entry, text, printed, lookups):
 
 def _check_by_search(entry, text, lookups):
     """The verdict for an entry with no printed DOI. A hit that is the
-    paper is used whether or not the search was complete; an
-    incomplete search that found no such paper is unchecked, since a
-    failed strategy may have found it."""
-    doi, strategy, incomplete = lookups.find(entry)
-    if not doi:
-        if incomplete:
+    paper is used whether or not the search was complete. not-found
+    only when every strategy completed; the first hit that was another
+    paper is then the closest record. Otherwise unchecked, since a
+    failed strategy or an unreadable record may have been the paper."""
+    found = _search(entry, text, lookups)
+    if found.paper:
+        hit = found.paper
+        return _matched(entry, hit.record, hit.match, hit.strategy, [],
+                        "Found by search ({})".format(hit.strategy))
+    if found.incomplete:
+        hit = found.closest or found.unreadable
+        if hit is None:
             return RefResult(entry, "unchecked", reason=(
                 "The search could not be completed and found no matching "
                 "record."))
-        return RefResult(entry, "not-found", reason=(
-            "No matching record was found in Crossref or OpenAlex."))
-    record = lookups.record(doi)
-    if record is None:
-        return RefResult(entry, "unchecked", strategy=strategy, reason=(
+        return RefResult(entry, "unchecked", strategy=hit.strategy, reason=(
             "The search could not be completed, and the record it found "
-            "({}) could not be read.".format(doi) if incomplete else
-            "A search found {}, but its record could not be read."
-            .format(doi)))
-    match = same_paper(text, record, found_by_search=True)
-    if match.same:
-        return _matched(entry, record, match, strategy, [],
-                        "Found by search ({})".format(strategy))
-    if incomplete:
-        return RefResult(entry, "unchecked", strategy=strategy, reason=(
-            "The search could not be completed, and the record it found "
-            "({}) is a different paper.".format(doi)))
-    return RefResult(entry, "not-found", closest=record,
-                     differences=list(match.differences), strategy=strategy,
-                     reason="The closest record found ({}) is a different "
-                     "paper.".format(doi))
+            "({}) {}.".format(hit.doi, "is a different paper" if found.closest
+                              else "could not be read")))
+    if found.unreadable:
+        return RefResult(
+            entry, "unchecked", strategy=found.unreadable.strategy, reason=(
+                "A search found {}, but its record could not be read."
+                .format(found.unreadable.doi)))
+    if found.closest:
+        hit = found.closest
+        return RefResult(entry, "not-found", closest=hit.record,
+                         differences=list(hit.match.differences),
+                         strategy=hit.strategy,
+                         reason="The closest record found ({}) is a "
+                         "different paper.".format(hit.doi))
+    return RefResult(entry, "not-found", reason=(
+        "No matching record was found in Crossref or OpenAlex."))
 
 
 def _matched(entry, record, match, strategy, extra, how):

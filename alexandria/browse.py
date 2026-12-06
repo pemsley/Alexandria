@@ -1327,7 +1327,16 @@ def make_card(row, parent_window, conn, on_saved, mark_labels=None,
     title.set_markup("<span foreground='{}'><b>{}</b></span>".format(
         _title_color(parent_window),
         safe_pango_markup(row["title"] or "(untitled)")))
-    title.set_halign(Gtk.Align.START)
+    # FILL, not START. In a horizontal box a wrapping label is measured
+    # for the row's height, and its natural width for that height is
+    # the narrowest that fits. A chip taller than one line of title (the
+    # MenuButton behind "Unverified" / "Check metadata", the summary
+    # chip) made the row tall, and a START-aligned title then shrank to
+    # that width: "Early Ribbon" / "diagrams for Proteins" with the rest
+    # of the row empty. Filling the slot makes the title wrap only at
+    # the window edge; xalign keeps the text on the left.
+    title.set_halign(Gtk.Align.FILL)
+    title.set_xalign(0.0)
     title.set_wrap(True)
     title.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
     # WORD_CHAR lets Pango break *inside* a word when it can't fit,

@@ -293,6 +293,104 @@ printed reference list where they do not.
 Select text to highlight it and attach a comment; highlights are
 saved in the sidecar and listed in the sidebar.
 
+### Checking a manuscript's references
+
+Before writing a referee report it is worth knowing which references
+are wrong. Alexandria can flag a reference whose DOI is real but
+belongs to a different paper, a DOI that is not registered, a
+reference that matches nothing in Crossref or OpenAlex, details that
+disagree with the record, and a cited paper that has been retracted.
+
+Choose **Open PDF Without Importing…** from the hamburger menu and
+pick the manuscript; it opens in the viewer. Press **Check
+references** in the viewer's toolbar and a pane fills in under the
+page, one row per reference. The button is there for papers already
+in the library as well.
+
+Each row carries one of these verdicts:
+
+- **EXACT** — the reference matches a record.
+- **LOOSE MATCH** — it matches a record, with differences that the row
+  spells out: a word or two that the record does not explain, no title
+  printed, a first author the record names differently, a DOI cut
+  short or with characters run on (a margin line number, say).
+  Loose matches are shown by default so they can be glanced over; the
+  filter at the bottom of the pane offers "Problems", "Problems and
+  loose matches" and "All".
+- **DOI ELSEWHERE** — the DOI given resolves to a different paper
+  from the one cited. The row shows what is printed, what the DOI
+  resolves to and what differs.
+- **DOI NOT FOUND** — the DOI given is not registered.
+- **NOT FOUND** — no matching record in Crossref or OpenAlex; when a
+  search found a near miss, the row names that closest record and
+  what differs from it.
+- **DETAILS DIFFER** — the paper was found, but, for example, the
+  year printed is not the record's.
+- **RETRACTED**, **WITHDRAWN**, **PARTIAL RETRACTION**, **CONCERN** —
+  the cited paper was retracted, withdrawn or partly retracted, or
+  carries an expression of concern (counted apart in the summary). A
+  paper that only OpenAlex flags reads "is marked as retracted in
+  OpenAlex". When the paper was matched loosely, the row and the
+  report say what the match rests on.
+- **COULD NOT CHECK** — a lookup failed, so nothing is claimed either
+  way.
+- **NOT CHECKED** — not shown to be a journal article, registered
+  outside Crossref and OpenAlex, or only a DOI is printed. A reference
+  with no DOI is looked up only when it shows it is an article or a
+  preprint (a volume with pages or an article number, or a preprint
+  server, and a year), so books, software, theses and web pages are,
+  as a rule, not checked.
+
+Every row shows the start of the reference as printed (dimmed under
+the evidence, or after "printed:" on a DOI ELSEWHERE row), so it says
+which reference it is. Click a row to jump to that reference on the
+page. Expanding it adds the reference in full, the reason for the
+verdict where the row shows something else, what differs, what the
+DOI really resolves to, the sentences that cite the reference (once
+the viewer has finished mapping the paper's citations) and the
+abstract (when OpenAlex has one). **Copy report** puts plain text on
+the clipboard for pasting into the referee report; loose matches are
+counted in it but not listed.
+
+The results last as long as the viewer window. Closing the pane only
+hides it: **Check references** brings it back with the same rows.
+**Check again**, at the bottom of the pane, looks every reference up
+afresh; **Retry** looks up again only those that could not be
+checked.
+
+Opening a PDF this way does not import it: no sidecar, thumbnail or
+index entry is made for it, and the results are not saved anywhere. A
+PDF saved in the library folder itself is imported by the library
+watcher, as any PDF there is, so keep manuscripts elsewhere.
+
+What is sent is whatever the app reads as the reference list. Each
+reference's text (at most its first 500 characters, and for an
+author-year list its first author's surname, year and journal) and
+its DOI go to Crossref and OpenAlex, with your contact address and
+OpenAlex key if you have configured them, exactly as for any other
+lookup the app makes; doi.org receives bare DOIs only, with no
+contact address. The app stops reading the list at figure legends,
+tables and similar headings, and the check never sends a DOI it has
+read that does not have a DOI's shape, not even inside a reference's
+text; but a manuscript laid out in an unusual way can still put other
+text where the reference list should be. Nothing else from the
+manuscript (its file name, its title, the text outside what is read
+as the reference list) is sent. No AI model is involved.
+
+A loose match or a NOT FOUND is a prompt to look, not a finding:
+reference lists are parsed from PDF text and the parse can be wrong,
+and the databases are incomplete. While OpenAlex is paused (over its
+daily allowance, or without a key) the check leans on Crossref:
+printed DOIs that Crossref knows are checked as usual, but a
+reference that needs OpenAlex (a title or author-year search, or a
+DOI that Crossref does not know) usually comes back COULD NOT CHECK.
+If the OpenAlex retraction lookup fails, is paused, or the check is
+stopped, retraction status comes from Crossref only, and the pane and
+the report say so.
+
+The same check runs from a terminal: `python3 check_refs.py
+manuscript.pdf`.
+
 ### Cards
 
 The chips along a card's title tell you about the paper at a glance:

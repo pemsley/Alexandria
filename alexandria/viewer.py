@@ -20,7 +20,8 @@ gi.require_version("Poppler", "0.18")
 from gi.repository import Adw, Gtk, Gdk, Gio, GLib, Pango, Poppler
 
 from . import (sidecar as sidecar_mod, identity, jats, pdf_links,
-               references_pdf, metrics)
+               references_pdf, metrics, ref_check)
+from .ref_check_pane import RefCheckPane
 
 
 _ZOOM_STEP = 1.25
@@ -42,6 +43,11 @@ _PAGE_CACHE_MAX = 8
 # document still needs a ceiling.
 _THUMB_WIDTH = 120
 _THUMB_CACHE_MAX = 80
+
+# A jump to a citation from the reference-check pane leaves this much of
+# the page above the citation in view, so the start of its sentence is
+# there to read rather than cut off by the top edge.
+_CITATION_LEAD_PT = 36
 
 
 def page_is_near(page_top, page_height, view_top, view_height, margin):
@@ -347,132 +353,11 @@ def _now_iso():
     return datetime.datetime.now().replace(microsecond=0).isoformat()
 
 
-# --- Bibliography-entry → BibTeX-shaped record helpers -----------------
-# Used by the citation popover when the user clicks "Add to library".
-# Vancouver-style entries look like:
-#   "Smith J, Jones K (2020) The clever paper. Nature 581:123-130"
-# We need a best-effort split into authors / year / title / journal so
-# we can hand a sensible record to bibtex_import.import_record.
-
-_YEAR_PAREN_RE = re.compile(r"\((\d{4})\)\s*")
-_TITLE_END_RE = re.compile(r"\.\s+(?=[A-Z])")
-
-# Nature style: "Authors. Title. Journal Abbrev. Vol, pages (Year)." —
-# the year sits at the very end and the journal is abbreviated (with
-# internal periods), so the generic parse below (which anchors on a
-# "(YYYY)" that precedes the title) recovers an empty title.
-_YEAR_END_RE = re.compile(r"\((\d{4})\)\.?\s*$")
-_VOL_PAGES_TAIL_RE = re.compile(r"\s+\d{1,4},\s*[A-Za-z]?\d[\w–—\-]*\s*$")
-_SENTENCE_SPLIT_RE = re.compile(r"\.\s+(?=[A-Z0-9])")
-# A personal author list carries the "Surname, I." shape; an
-# organisational author ("wwPDB Consortium", "RCSB PDB") does not — used
-# to decide whether find_doi should author-gate (group names never match
-# the paper's real author list, so gating on them drops good matches).
-_PERSONAL_AUTHOR_RE = re.compile(r"[A-Za-z]{2,},\s*[A-Z]\.")
-
-
-def _looks_personal(authors_str):
-    return bool(_PERSONAL_AUTHOR_RE.search(authors_str or ""))
-
-
-def _split_nature_style(text):
-    """Parse a Nature-style entry whose year sits at the end:
-    "Authors. Title. Journal Abbrev. Vol, pages (Year).". Returns
-    (authors, year, title, journal), or None when the shape doesn't fit.
-
-    The title is the ". "-delimited segment with the most lowercase-
-    initial words: titles carry articles/prepositions/verbs ("the",
-    "of", "is") that author names and journal abbreviations don't. That
-    separates it from author initials (which split into tiny "H"/"W"
-    segments) and from short journal abbreviations even when a long
-    author list would otherwise be the longest chunk."""
-    ym = _YEAR_END_RE.search(text)
-    if not ym:
-        return None
-    vm = _VOL_PAGES_TAIL_RE.search(text[:ym.start()].rstrip())
-    if not vm:
-        return None
-    before_vol = text[:ym.start()][:vm.start()].strip()
-    segs = [s.strip() for s in _SENTENCE_SPLIT_RE.split(before_vol) if s.strip()]
-    if len(segs) < 2:
-        return None
-
-    def lower_words(seg):
-        return sum(1 for w in seg.split() if w[:1].islower())
-
-    ti = max(range(len(segs)),
-             key=lambda i: (lower_words(segs[i]), len(segs[i])))
-    title = segs[ti].rstrip(".").strip()
-    if len(title) < 8:
-        return None
-    authors_str = ". ".join(segs[:ti]).strip()
-    journal = ". ".join(segs[ti + 1:]).strip().rstrip(".")
-    return authors_str, int(ym.group(1)), title, journal
-
-
-def _split_entry_text(text):
-    """Best-effort (authors_str, year, title, journal) for a Vancouver-
-    style bibliography entry. Returns (None, None, None, None) when
-    the year pattern is missing — that's our anchor and without it
-    the rest is too unreliable to guess at."""
-    text = text or ""
-    nat = _split_nature_style(text)
-    if nat is not None:
-        return nat
-    m = _YEAR_PAREN_RE.search(text)
-    if not m:
-        return None, None, None, None
-    year = int(m.group(1))
-    authors_str = text[:m.start()].strip().rstrip(",")
-    # Cell-style bibliographies write "(2020). Title…" — the period
-    # right after the year-paren combines with the leading space and
-    # the capital T to satisfy `_TITLE_END_RE` at offset 0, eating
-    # the entire title into `journal_etc` and leaving title empty.
-    # Strip leading whitespace and periods so the search starts at
-    # the title's first real character.
-    rest = text[m.end():].lstrip(" \t.").strip()
-    m2 = _TITLE_END_RE.search(rest)
-    if m2:
-        title = rest[:m2.start()].strip()
-        journal_etc = rest[m2.end():].strip()
-    else:
-        title = rest.rstrip(".").strip()
-        journal_etc = ""
-    title = title.rstrip(".").strip()
-    # "Journal Name 12:345-356" — keep the journal name only.
-    journal = re.split(r"\s+\d", journal_etc, maxsplit=1)[0].strip()
-    return authors_str, year, title, journal
-
-
-def _author_surnames(authors_str):
-    """First word of each comma-separated author becomes the surname.
-    "Smith J, van Dijk AA, Anand-Apte B" → ["Smith", "van", "Anand-Apte"].
-    Heuristic — good enough to feed `find_doi`'s author-overlap gate.
-
-    Cell-style entries use Vancouver-with-year and connect the last
-    two authors with "and": "Aldridge, S., and Teichmann, S.A.".
-    Strip leading "and"/"&" connectors and skip comma-chunks that
-    are pure initials ("S.", "S.A.", "M.-A.") so we end up with
-    ["Aldridge", "Teichmann"] instead of ["Aldridge", "S.", "and",
-    "S.A."]."""
-    if not authors_str:
-        return []
-    out = []
-    for chunk in authors_str.split(","):
-        chunk = chunk.strip()
-        if not chunk:
-            continue
-        words = chunk.split()
-        while words and words[0].lower() in ("and", "&"):
-            words = words[1:]
-        if not words:
-            continue
-        first = words[0]
-        # Skip pure-initial chunks like "S.", "S.A.", "M.-A.".
-        if re.fullmatch(r"[A-Z]\.(?:[\s\-]?[A-Z]\.)*", first):
-            continue
-        out.append(first)
-    return out
+# Bibliography-entry parsing and the DOI-finding chain live in ref_check
+# (headless); re-exported here for the citation popover and for other
+# importers of these names.
+from .ref_check import (_looks_personal, _split_entry_text,  # noqa: E402,F401
+                        _author_surnames, find_entry_doi)
 
 
 def _build_br(entry, resolved):
@@ -659,6 +544,17 @@ def _jats_citation_links(pdf_path, bib_entries):
         return {}
 
 
+def _merge_retry(base, retry):
+    """The finished reference check `base` with the results of `retry`,
+    a re-check of some of its entries, put in place of theirs: every
+    entry once, in entry order. The retraction check is complete only
+    when both runs completed theirs."""
+    redone = {id(r.entry): r for r in retry.results}
+    return ref_check.CheckRun(
+        [redone.get(id(r.entry), r) for r in base.results],
+        base.retraction_complete and retry.retraction_complete)
+
+
 def open_viewer(parent, pdf_path, sidecar_path=None):
     """Public entry point: open `pdf_path` in a new viewer window.
 
@@ -758,6 +654,17 @@ class PdfViewerWindow(Gtk.Window):
         # unwinds one step at a time.
         self._jump_stack = []
 
+        # The reference check ("Check references"): one run at a time,
+        # on a worker thread. The stop flag is set when the window
+        # closes; the run stops starting entries, and anything it hands
+        # the main loop from then on is dropped unshown. The parsed
+        # list is kept for the next check; the finished run, for Retry.
+        # All of it lives in memory only.
+        self._ref_check_stop = threading.Event()
+        self._ref_check_running = False
+        self._ref_check_entries = None
+        self._ref_check_run = None
+
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
 
         # --- Toolbar ---
@@ -845,13 +752,21 @@ class PdfViewerWindow(Gtk.Window):
         self.back_btn.set_visible(False)
         self.back_btn.connect("clicked", lambda _b: self._jump_back())
 
+        # For every PDF, imported or not: the referee's case is a
+        # manuscript opened without importing it.
+        self.ref_check_btn = Gtk.Button(label="Check references")
+        self.ref_check_btn.set_tooltip_text(
+            "Check each reference in this PDF against Crossref, "
+            "OpenAlex and doi.org")
+        self.ref_check_btn.connect("clicked", self._on_check_references)
+
         for w in (first_btn, prev_btn, self.page_entry, self.page_total_lbl,
                   next_btn, last_btn, sep,
                   zoom_out_btn, zoom_reset_btn, zoom_in_btn, zoom_fit_btn,
                   self.zoom_lbl, sep2,
                   self.find_entry, find_prev_btn, find_next_btn,
                   self.find_count_lbl, sep3, self.sidebar_toggle,
-                  self.back_btn, self.ref_btn):
+                  self.back_btn, self.ref_btn, self.ref_check_btn):
             tb.append(w)
 
         outer.append(tb)
@@ -895,7 +810,30 @@ class PdfViewerWindow(Gtk.Window):
         self.split.set_vexpand(True)
         # Keep the toolbar button showing the state it starts in.
         self.sidebar_toggle.set_active(True)
-        outer.append(self.split)
+
+        # The reference check's results, in a pane below the pages:
+        # full-width rows of horizontal text, not a narrow column.
+        # Hidden until the first check and after its close button.
+        # The divider can be dragged, but not so far that the pages
+        # shrink below their minimum.
+        self.ref_check_pane = RefCheckPane(
+            on_jump_to_entry=self._jump_to_bib_entry,
+            citing_sentences_for=self._citing_sentences_for,
+            abstract_for=self._ref_check_abstract,
+            on_retry=self._on_ref_check_retry,
+            on_close=self._close_ref_check_pane,
+            on_check_again=self._on_ref_check_again)
+        self.ref_check_pane.set_visible(False)
+        self._ref_check_paned = Gtk.Paned(
+            orientation=Gtk.Orientation.VERTICAL)
+        self._ref_check_paned.set_start_child(self.split)
+        self._ref_check_paned.set_end_child(self.ref_check_pane)
+        self._ref_check_paned.set_resize_start_child(True)
+        self._ref_check_paned.set_shrink_start_child(False)
+        self._ref_check_paned.set_resize_end_child(False)
+        self._ref_check_paned.set_shrink_end_child(False)
+        self._ref_check_paned.set_vexpand(True)
+        outer.append(self._ref_check_paned)
         self.set_child(outer)
 
         # --- Wire up actions ---
@@ -1012,6 +950,8 @@ class PdfViewerWindow(Gtk.Window):
     def _stop_rendering(self, *_a):
         self._render_stop.set()
         self._pending_ev.set()
+        # The window's close-request: a reference check stops too.
+        self._ref_check_stop.set()
         return False
 
     def _redraw_page(self, page_idx):
@@ -1641,8 +1581,15 @@ class PdfViewerWindow(Gtk.Window):
         try:
             links = build_citation_links(pdf_path)
         except Exception as e:
-            print("[viewer] citation links failed for {}: {}".format(
-                pdf_path, e))
+            if self.sidecar_path:
+                print("[viewer] citation links failed for {}: {}".format(
+                    pdf_path, e))
+            else:
+                # Not in the library: perhaps a manuscript under
+                # review, which the log (attached to bug reports) must
+                # not name. The exception's text can hold the path.
+                print("[viewer] citation links failed: {}".format(
+                    type(e).__name__))
             links = {}
         GLib.idle_add(self._apply_citation_links, links)
 
@@ -2166,44 +2113,14 @@ class PdfViewerWindow(Gtk.Window):
                       popover, status, content, entry, resolved)
 
     def _resolve_reference_blocking(self, entry):
-        """Background-thread resolution. If the parsed entry already
-        has a DOI we go straight to OpenAlex by DOI; otherwise we
-        ask OpenAlex to resolve the entry by either:
-
-        - author-year search (Acta Cryst, IUCr, older crystallography
-          journals): the citation has no title, so we search by
-          first-author surname + year + a soft journal-name match.
-        - title-based search (numbered/Vancouver-style): the existing
-          `metrics.find_doi` path with the heuristic title/author/year
-          split of the entry text.
+        """Background-thread resolution. The entry's printed DOI if it
+        has one, else a DOI found by `ref_check.find_entry_doi`'s chain
+        (author-year search, Crossref's bibliographic matcher, then
+        title search), then its metadata.
 
         Returns the normalised metadata dict from
-        `metrics.fetch_work_by_doi`, or None if nothing matched."""
-        doi = entry.get("doi")
-        if not doi and entry.get("surname") and entry.get("year"):
-            doi = metrics.find_doi_by_author_year(
-                entry["surname"], entry["year"],
-                journal=entry.get("journal"))
-        if not doi:
-            # Crossref's bibliographic matcher handles most numbered /
-            # Vancouver / Nature styles and is surname-gated, so it's our
-            # first, most reliable pass.
-            doi = metrics.find_doi_by_citation(entry.get("text") or "")
-        if not doi:
-            # Title-search fallback for what Crossref misses — notably
-            # organisation-authored papers ("wwPDB Consortium …"), where
-            # Crossref returns a wrong same-topic paper. When the author
-            # is an organisation we drop find_doi's author gate (a group
-            # name never matches the real author list) and lean on
-            # title + journal + year instead.
-            authors_str, year, title, journal = _split_entry_text(
-                entry.get("text") or "")
-            if title:
-                surnames = (_author_surnames(authors_str)
-                            if _looks_personal(authors_str) else [])
-                doi = metrics.find_doi(
-                    title, year=year, author_names=surnames,
-                    journal=journal or None)
+        `metrics.resolve_doi`, or None if nothing matched."""
+        doi, _strategy = find_entry_doi(entry)
         if not doi:
             return None
         # OpenAlex first, Crossref fallback: when OpenAlex is rate-limited
@@ -2453,6 +2370,192 @@ class PdfViewerWindow(Gtk.Window):
 
     def _update_back_btn(self):
         self.back_btn.set_visible(bool(self._jump_stack))
+
+    # --- Reference check -----------------------------------------------
+    #
+    # Every entry of the PDF's reference list looked up (`ref_check`),
+    # one verdict per entry in the pane below the pages. Nothing here
+    # prints: the log is attached to bug reports, and a manuscript
+    # under review must leave no trace in it.
+
+    def _on_check_references(self, _button):
+        """Check the whole reference list. Results live for the life of
+        the window: while a check runs, or once one has finished, a press
+        shows the pane again with its rows (closing the pane only hides
+        it). A new check starts from here only when none has run; after
+        that, from the pane's Check again. Parsing and lookups run on a
+        worker thread."""
+        if self._ref_check_running or self._ref_check_run is not None:
+            self._show_ref_check_pane()
+            return
+        self._start_ref_check(self._parsed_bibliography(), None)
+
+    def _on_ref_check_again(self):
+        """The pane's Check again: every reference looked up afresh.
+        Nothing while a check is running."""
+        if self._ref_check_running:
+            return
+        self._start_ref_check(self._parsed_bibliography(), None)
+
+    def _on_ref_check_retry(self, entries):
+        """The pane's Retry: check `entries` (those that could not be
+        checked) again, and finish with the whole list, theirs
+        replaced. Nothing while a check is running."""
+        if self._ref_check_running:
+            return
+        if self._ref_check_run is None or not entries:
+            return
+        self._start_ref_check(list(entries), self._ref_check_run)
+
+    def _start_ref_check(self, entries, base):
+        self._ref_check_running = True
+        self.ref_check_pane.set_busy(True)
+        threading.Thread(target=self._ref_check_worker,
+                         args=(entries, base), name="ref-check",
+                         daemon=True).start()
+
+    def _parsed_bibliography(self):
+        """The reference list as this window already parsed it from the
+        PDF, or None. The citation popover's JATS list is not reused:
+        its entries have no position on the page to jump to."""
+        if self._ref_check_entries is not None:
+            return self._ref_check_entries
+        if (self._bibliography_by_n is not None
+                and self._bibliography_source == "pdf"):
+            return list(self._bibliography_by_n.values())
+        return None
+
+    def _ref_check_worker(self, entries, base=None):
+        """Worker thread. Parses the reference list when `entries` is
+        None, checks every entry, handing each result to the main loop
+        as it lands, then the finished run. With `base`, the finished
+        run some of whose `entries` are being retried, the run handed
+        back is `base` with their new results in place."""
+        if entries is None:
+            try:
+                entries = references_pdf.parse_bibliography(self.pdf_path)
+            except Exception as e:
+                # The type only: a message can carry the path or text.
+                print("[viewer] reference check: reading the reference "
+                      "list failed ({})".format(type(e).__name__))
+                entries = []
+        if base is None:
+            GLib.idle_add(self._ref_check_begin, entries)
+        if not entries:
+            run = ref_check.CheckRun([], True)
+        else:
+            try:
+                run = ref_check.check_entries(
+                    entries, ref_check.Lookups.live(),
+                    on_result=self._ref_check_deliver,
+                    should_stop=self._ref_check_stop.is_set)
+            except Exception as e:
+                # One entry failing never gets here; this is the run
+                # itself failing. Every row still gets a verdict, and
+                # the pane can check again. The type only is logged.
+                print("[viewer] reference check failed ({})".format(
+                    type(e).__name__))
+                run = ref_check.CheckRun(
+                    [ref_check.RefResult(
+                        e, "unchecked",
+                        reason=ref_check.INTERNAL_ERROR_REASON)
+                     for e in entries], False)
+        if base is not None:
+            run = _merge_retry(base, run)
+        GLib.idle_add(self._ref_check_end, run)
+
+    def _ref_check_deliver(self, result):
+        """Worker threads: one result for the pane. The retraction pass
+        can send a second for the same entry."""
+        GLib.idle_add(self._ref_check_show_result, result)
+
+    def _ref_check_begin(self, entries):
+        if self._ref_check_stop.is_set():
+            return False
+        self._ref_check_entries = entries
+        self.ref_check_pane.start(entries)
+        self._show_ref_check_pane()
+        return False
+
+    def _ref_check_show_result(self, result):
+        if self._ref_check_stop.is_set():
+            return False
+        self.ref_check_pane.set_result(result)
+        return False
+
+    def _ref_check_end(self, run):
+        if self._ref_check_stop.is_set():
+            return False
+        self._ref_check_run = run
+        self._ref_check_running = False
+        self.ref_check_pane.finish(run)
+        return False
+
+    def _ref_check_abstract(self, doi):
+        """The pane's worker thread: the abstract for an expanded row.
+        None once the window has closed, so nothing is shown in it."""
+        text = ref_check.Lookups.live().abstract(doi)
+        return None if self._ref_check_stop.is_set() else text
+
+    def _show_ref_check_pane(self):
+        """Show the pane. The first time, it takes about a third of the
+        height; after that it keeps wherever the divider was left."""
+        if self.ref_check_pane.get_visible():
+            return
+        paned = self._ref_check_paned
+        if not paned.get_property("position-set"):
+            height = paned.get_height() or self.get_default_size()[1]
+            paned.set_position(height * 2 // 3)
+        self.ref_check_pane.set_visible(True)
+
+    def _close_ref_check_pane(self):
+        self.ref_check_pane.set_visible(False)
+
+    def _jump_to_bib_entry(self, entry):
+        """Scroll to `entry` in the reference list; Back returns.
+        `y_top_poppler` is converted as `references_pdf` converts it for
+        citation links (page height minus it), so this lands where a
+        click on a citation of the entry would."""
+        page_idx = entry.get("page")
+        if page_idx is None or not 0 <= page_idx < self.n_pages:
+            return
+        top = None
+        if entry.get("y_top_poppler") is not None:
+            _, ph = self.doc.get_page(page_idx).get_size()
+            top = ph - entry["y_top_poppler"]
+        self._push_jump_origin()
+        self._jump_to(page_idx, top)
+
+    def _citing_sentences_for(self, entry):
+        """`[(sentence, jump), ...]`: the sentences citing `entry`, from
+        the citation-link map, each listed once per page; `jump` scrolls
+        to the citation (Back returns). Empty until the map is built,
+        and for an entry nothing in the text links to."""
+        if not self._citation_links_ready:
+            return []
+        n = entry.get("n")
+        out, seen = [], set()
+        for page_idx, links in sorted(self.citation_links.items()):
+            for rect, _target_page, _target_top, ref_n in links:
+                if n is None or ref_n != n:
+                    continue
+                sentence = references_pdf.citation_context(
+                    self.doc.get_page(page_idx), rect)
+                if not sentence or (page_idx, sentence) in seen:
+                    continue
+                seen.add((page_idx, sentence))
+                out.append((sentence,
+                            lambda p=page_idx, r=rect:
+                                self._jump_to_citation(p, r)))
+        return out
+
+    def _jump_to_citation(self, page_idx, rect):
+        """Scroll to a citation link (`rect` in PDF user space), with a
+        little of the text above it in view; Back returns."""
+        _, ph = self.doc.get_page(page_idx).get_size()
+        top = min(max(rect[1], rect[3]) + _CITATION_LEAD_PT, ph)
+        self._push_jump_origin()
+        self._jump_to(page_idx, top)
 
     # --- Popovers ------------------------------------------------------
 

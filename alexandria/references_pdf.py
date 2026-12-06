@@ -62,6 +62,87 @@ _END_HEADER_RE = re.compile(
     r"^\s*(?:\d+[\.\)]?\s+)?(" + "|".join(_END_HEADERS) + r")\b",
     re.IGNORECASE)
 
+# Headings that end the list only when they are the whole line: a
+# submitted manuscript puts its figure legends and tables after the
+# reference list, and "Funding" or "Tables" can open a line of an entry.
+_END_HEADING_LINES = (
+    r"figure\s+legends",
+    r"figure\s+captions",
+    r"legends\s+to\s+figures",
+    r"figures",
+    r"tables",
+    r"extended\s+data",
+    r"supplementary\s+(?:information|materials?|data|figures|tables)",
+    r"supporting\s+information",
+    r"appendix",
+    r"acknowledg(?:e)?ments",
+    r"author\s+contributions",
+    r"competing\s+interests",
+    r"data\s+availability",
+    r"funding",
+)
+_END_HEADING_LINE_RE = re.compile(
+    r"^\s*(?:\d+[\.\)]?\s+)?(?:" + "|".join(_END_HEADING_LINES)
+    + r")\s*[.:]?\s*$",
+    re.IGNORECASE)
+
+# A figure or table caption at the start of a line: "Figure 1.",
+# "Fig. 2:", "Figure S3 |", "Table 1 Data ...", "Extended Data Fig. 4".
+# It ends the list only in a line-numbered manuscript, whose legends and
+# tables follow the list: in a published paper a float can sit on a
+# page of the list, and the references go on after it.
+_CAPTION_LINE_RE = re.compile(
+    r"^\s*(?:extended\s+data\s+)?(?:fig(?:ure)?\.?|table)\s*S?\d+[a-z]?\b",
+    re.IGNORECASE)
+
+
+def _is_end_heading(text):
+    """True when the line `text` is a heading of what follows a
+    reference list (in any document)."""
+    return bool(_END_HEADER_RE.match(text)
+                or _END_HEADING_LINE_RE.match(text))
+
+
+def _list_goes_on(lines, j, edges):
+    """True when a reference marker continuing the list comes after
+    line `j` of `lines` (before any end heading): the next number after
+    the last one before `j`, or, in a list with no numbers, an
+    author-year entry at a column edge. So a reference whose wrapped
+    line happens to start "Table 2 of ..." does not end the list."""
+    last = None
+    for rec in lines[:j]:
+        m = _ENTRY_RE.match(rec[1])
+        if m:
+            last = int(m.group(1) or m.group(2))
+    for rec in lines[j + 1:]:
+        if _is_end_heading(rec[1]):
+            return False
+        if last is not None:
+            m = _ENTRY_RE.match(rec[1])
+            if m and int(m.group(1) or m.group(2)) == last + 1:
+                return True
+        elif (_AUTHOR_YEAR_ENTRY_RE.match(rec[1])
+              and any(abs(rec[2] - e) <= 10.0 for e in edges)):
+            return True
+    return False
+
+
+# A reference that runs on past this is not a reference: whatever was
+# taken for its continuation (an unheaded section after the list) is
+# dropped, not attached. The line cap applies to line-numbered
+# manuscripts only: in a two-column published paper a reference with a
+# hundred authors runs to 15 short lines and is still one reference.
+_ENTRY_MAX_LINES = 12
+_ENTRY_MAX_CHARS = 1200
+
+# A vertical gap this many times the list's usual line pitch is a blank
+# line: a wrapped DOI is never joined across one.
+_BLANK_LINE_PITCHES = 1.6
+
+# Poppler y (points from the page top) above which a line at the top
+# of a page is taken for a running header.
+_HEADER_BAND_Y = 50.0
+
 # Running headers / footers that survive into the text stream and
 # would otherwise attach as continuation lines to the previous
 # bibliography entry. We drop these outright before walking entries.
@@ -106,27 +187,19 @@ _AUTHOR_YEAR_YEAR_RE = re.compile(r"\((\d{4})([a-z])?\)")
 
 _DOI_RE = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Z0-9]+", re.IGNORECASE)
 
-# Stitches DOI fragments split across lines (e.g. "10.1234/abc def"
-# from a wrapped URL) — applied iteratively until stable.
-_FRAGMENT_DOI_RE = re.compile(
-    r"(10\.\d{4,9}/[-._;()/:A-Z0-9]*?)\s+([-._;()/:A-Z0-9])",
-    re.IGNORECASE,
-)
-
-
 def _open_doc(pdf_path):
     gfile = Gio.File.new_for_path(pdf_path)
     return Poppler.Document.new_from_gfile(gfile, None, None)
 
 
-def _page_lines(page):
-    """Return [(text, x1, y1, x2, y2), ...] for one page's visual
-    lines. Coordinates are in PDF points with the origin at the top
-    of the page (poppler-glib convention).
+def _page_raw(page):
+    """One page's visual lines, as `(char_lines, None)` when poppler's
+    text layout aligns with its text (each line a list of (char, rect),
+    coordinates in PDF points from the page top), else
+    `(None, [(text, x1, y1, x2, y2), ...])` positionless fallback lines.
 
     Uses get_text_layout() so column-aware reading order can be
-    reconstructed; falls back to positionless lines if the layout
-    array can't be aligned with get_text()."""
+    reconstructed."""
     text = page.get_text() or ""
     res = page.get_text_layout()
     if isinstance(res, tuple):
@@ -135,13 +208,13 @@ def _page_lines(page):
         rects = res
         ok = rects is not None
     if not ok or rects is None:
-        return _fallback_lines(text)
+        return None, _fallback_lines(text)
     if len(rects) == len(text):
-        return _zip_into_lines(text, rects, split_on_newline=True)
+        return _zip_into_lines(text, rects, split_on_newline=True), None
     no_nl = text.replace("\n", "")
     if len(rects) == len(no_nl):
-        return _zip_into_lines(no_nl, rects, split_on_newline=False)
-    return _fallback_lines(text)
+        return _zip_into_lines(no_nl, rects, split_on_newline=False), None
+    return None, _fallback_lines(text)
 
 
 def _fallback_lines(text):
@@ -163,27 +236,27 @@ def _zip_into_lines(text, rects, split_on_newline):
     spatially-distant entry — the PNAS bibliography hits this on
     the col-0-to-col-1 wrap."""
     BIG_Y_JUMP = 30.0  # bigger than normal line spacing (~8-15pt)
-    out = []
+    pending = []
     cur = []
     last_y = None
     for ch, r in zip(text, rects):
         if split_on_newline and ch == "\n":
-            _flush_line(cur, out)
+            pending.append(cur)
             cur = []
             last_y = None
             continue
         if last_y is not None:
             small_jump = abs(r.y1 - last_y) > 4.0
             if (not split_on_newline) and small_jump:
-                _flush_line(cur, out)
+                pending.append(cur)
                 cur = []
             elif split_on_newline and abs(r.y1 - last_y) > BIG_Y_JUMP:
-                _flush_line(cur, out)
+                pending.append(cur)
                 cur = []
         cur.append((ch, r))
         last_y = r.y1
-    _flush_line(cur, out)
-    return out
+    pending.append(cur)
+    return pending
 
 
 # Zero-width characters that some publishers (Springer in particular)
@@ -191,6 +264,90 @@ def _zip_into_lines(text, rects, split_on_newline):
 # don't render visibly but break our DOI regex.
 _ZERO_WIDTH = "".join(["​", "‌", "‍", "﻿", "­"])
 _ZERO_WIDTH_TRANS = str.maketrans("", "", _ZERO_WIDTH)
+
+
+# Peer-review manuscripts carry a running line number in the margin
+# (LaTeX lineno, Word/LibreOffice line numbering). At double spacing
+# poppler fuses it onto the start of the line's text ("32References",
+# "73[17] Smith") and leaves it as a line of its own on blank lines; at
+# single or 1.5 spacing every number is a line of its own.
+_MARGIN_MIN_LINES = 3
+_MARGIN_MIN_SHARE = 0.6
+
+
+def _leading_number(chars):
+    """Length of a leading 1-4 digit run that looks like a margin
+    number: the line is only that run (trailing spaces aside), or the
+    next glyph follows it with no space character (a real "1
+    Introduction" has one)."""
+    n = 0
+    while (n < len(chars) and n < 5 and chars[n][0].isdigit()
+           and (n == 0 or chars[n][1].x1 - chars[n - 1][1].x2 < 2.0)):
+        n += 1
+    if n == 0 or n > 4:
+        return 0
+    if all(ch.isspace() for ch, _ in chars[n:]):
+        return n
+    nxt = chars[n]
+    if nxt[0].isspace() or nxt[0] in ".)]":
+        return 0
+    return n
+
+
+def _has_text_after(chars, n):
+    """True when `chars` holds a non-space glyph after its first `n`."""
+    return any(not ch.isspace() for ch, _ in chars[n:])
+
+
+def _margin_edges(chars, n):
+    return (("x2", round(chars[n - 1][1].x2 * 2) / 2),
+            ("x1", round(chars[0][1].x1 * 2) / 2))
+
+
+def _margin_column(pages):
+    """The edge (right or left, rounded) shared by the margin line
+    numbers of the document, or None.
+
+    `pages` is a list of per-page char-line lists. A page votes for an
+    edge when it has a margin number (see `_leading_number`: fused onto
+    a line or standing alone) ending or starting there for most of its
+    text lines: line numbers form a column down the page, while chance
+    digits at the start of a line (table rows, axis labels) do not.
+    The share is measured against the lines that carry text, not
+    against every line: at single spacing each number is a line of its
+    own, so counting those (and empty lines) would halve the share. The
+    decision is made once for the document, so a short last page or a
+    page of unnumbered floats is stripped too."""
+    wins = {}
+    for char_lines in pages:
+        votes = {}
+        text_lines = 0
+        for chars in char_lines:
+            n = _leading_number(chars)
+            if n:
+                for key in _margin_edges(chars, n):
+                    votes[key] = votes.get(key, 0) + 1
+            if _has_text_after(chars, n):
+                text_lines += 1
+        need = max(_MARGIN_MIN_LINES, _MARGIN_MIN_SHARE * text_lines)
+        for key, count in votes.items():
+            if count >= need:
+                wins[key] = wins.get(key, 0) + 1
+    if not wins:
+        return None
+    return max(wins, key=wins.get)
+
+
+def _strip_margin_numbers(char_lines, column):
+    """`char_lines` without the line numbers on the `column` edge."""
+    out = []
+    for chars in char_lines:
+        n = _leading_number(chars)
+        if n and column in _margin_edges(chars, n):
+            chars = chars[n:]
+        if chars:
+            out.append(chars)
+    return out
 
 
 def _flush_line(chars, out):
@@ -207,11 +364,25 @@ def _flush_line(chars, out):
     out.append((line_text, min(xs1), min(ys1), max(xs2), max(ys2)))
 
 
-def _doc_lines(doc):
-    """[(page_idx, text, x1, y1, x2, y2), ...] across all pages."""
+def _doc_lines(doc, numbered=None):
+    """[(page_idx, text, x1, y1, x2, y2), ...] across all pages.
+    Appends True to `numbered` (when given) if the document carries
+    margin line numbers, which are dropped."""
+    raw = [_page_raw(doc.get_page(pi)) for pi in range(doc.get_n_pages())]
+    column = _margin_column([c for c, _ in raw if c is not None])
+    if column is not None and numbered is not None:
+        numbered.append(True)
     out = []
-    for pi in range(doc.get_n_pages()):
-        for line in _page_lines(doc.get_page(pi)):
+    for pi, (char_lines, fallback) in enumerate(raw):
+        if char_lines is None:
+            lines = fallback
+        else:
+            if column is not None:
+                char_lines = _strip_margin_numbers(char_lines, column)
+            lines = []
+            for chars in char_lines:
+                _flush_line(chars, lines)
+        for line in lines:
             out.append((pi,) + line)
     return out
 
@@ -295,16 +466,57 @@ def _sort_reading_order(lines, edges, row_tol=3.0):
     return out
 
 
-def _stitch_wrapped(text):
-    """Reassemble tokens that line-wrapping split with a space.
-    Soft-hyphen wraps (`s41598-` / `12345`) come first; then any
-    space inside a `10.NNNN/...` DOI body is collapsed iteratively."""
-    text = re.sub(r"(\w)-\s+(\w)", r"\1\2", text)
-    prev = None
-    while prev != text:
-        prev = text
-        text = _FRAGMENT_DOI_RE.sub(r"\1\2", text)
-    return text
+# The text so far ends inside a DOI (possibly cut at a line end).
+_DOI_AT_END_RE = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Z0-9]*$", re.IGNORECASE)
+_DOI_CHARS_RE = re.compile(r"[-._;()/:A-Z0-9]+", re.IGNORECASE)
+
+
+def _is_doi_tail(line):
+    """True when `line` starts with what can be the rest of a DOI cut at
+    the previous line's end: DOI characters holding a digit, or a
+    `./_-` before their last character. A plain word ("Figure",
+    "PMID:", "Notes") or an initial ("J.") is never a DOI tail."""
+    m = _DOI_CHARS_RE.match(line)
+    if not m:
+        return False
+    token = m.group(0)
+    return (any(ch.isdigit() for ch in token)
+            or any(ch in "./_-" for ch in token[:-1]))
+
+
+def _join_entry_lines(lines):
+    """Join an entry's lines, `[(text, blank_before), ...]`, into one
+    string. A DOI cut at a line end is glued to its tail on the next
+    line; never across a blank line, and never onto a plain word. A
+    word hyphenated at a line end is rejoined."""
+    text = ""
+    for line, blank_before in lines:
+        if not text:
+            text = line
+        elif (not blank_before and _DOI_AT_END_RE.search(text)
+              and _is_doi_tail(line)):
+            text += line
+        else:
+            text += " " + line
+    return re.sub(r"(\w)-\s+(\w)", r"\1\2", text)
+
+
+def _cap_entry(text):
+    """`text` cut to `_ENTRY_MAX_CHARS`, at a space so that no DOI or
+    word is left half there."""
+    if len(text) <= _ENTRY_MAX_CHARS:
+        return text
+    cut = text[:_ENTRY_MAX_CHARS]
+    space = cut.rfind(" ")
+    return (cut[:space] if space > 0 else cut).rstrip()
+
+
+def _line_pitch(lines):
+    """The usual distance between successive lines of `lines` (records
+    in reading order), or None."""
+    steps = sorted(b[3] - a[3] for a, b in zip(lines, lines[1:])
+                   if a[0] == b[0] and 0.5 < b[3] - a[3] < 60.0)
+    return steps[len(steps) // 2] if steps else None
 
 
 def _normalize_doi(doi):
@@ -396,9 +608,11 @@ def parse_bibliography(pdf_path):
         doc = _open_doc(pdf_path)
     except Exception:
         return []
-    lines = _doc_lines(doc)
+    numbered = []
+    lines = _doc_lines(doc, numbered)
     if not lines:
         return []
+    manuscript = bool(numbered)
 
     # Find the bibliography header by spatial position. Two-column
     # journals often place "References" in column 1 with article
@@ -501,7 +715,9 @@ def parse_bibliography(pdf_path):
 
     cutoff = len(candidate)
     for j, rec in enumerate(candidate):
-        if _END_HEADER_RE.match(rec[1]):
+        if _is_end_heading(rec[1]) or (
+                manuscript and _CAPTION_LINE_RE.match(rec[1])
+                and not _list_goes_on(candidate, j, edges)):
             cutoff = j
             break
     bib = candidate[:cutoff]
@@ -542,13 +758,41 @@ def parse_bibliography(pdf_path):
             prev = page_first_marker_y.get(pi)
             if prev is None or y1 < prev:
                 page_first_marker_y[pi] = y1
-    bib = [
-        rec for rec in bib
-        if _is_marker(rec)
-        or rec[0] not in page_first_marker_y
-        or rec[3] >= page_first_marker_y[rec[0]]
-    ]
+
+    def _shape(rec):
+        # a page number standing apart at either end does not make two
+        # headers differ (digits glued to a word, as in a DOI, do)
+        return re.sub(r"^\d+\s+|\s+\d+$", "", rec[1].strip().lower())
+
+    def _above_first_marker(rec):
+        return (not _is_marker(rec)
+                and rec[0] in page_first_marker_y
+                and rec[3] < page_first_marker_y[rec[0]])
+
+    # In a line-numbered manuscript there is no running header, and
+    # the top line of a page is usually the tail of an entry that broke
+    # across the page. Only a line in the top margin, or the same line
+    # (page numbers aside) at the top of more than one page, is dropped.
+    pages_of_shape = {}
+    for rec in bib:
+        if _above_first_marker(rec):
+            pages_of_shape.setdefault(_shape(rec), set()).add(rec[0])
+
+    def _is_header(rec):
+        if not manuscript:
+            return True
+        return rec[3] < _HEADER_BAND_Y or len(pages_of_shape[_shape(rec)]) > 1
+
+    bib = [rec for rec in bib
+           if not (_above_first_marker(rec) and _is_header(rec))]
     bib = [rec for rec in bib if not _NOISE_RE.match(rec[1])]
+    # A bare number as the last line of a page is the page number.
+    page_last_y = {}
+    for rec in bib:
+        page_last_y[rec[0]] = max(page_last_y.get(rec[0], 0.0), rec[3])
+    bib = [rec for rec in bib
+           if not (re.fullmatch(r"\s*\d{1,4}\s*", rec[1])
+                   and rec[3] >= page_last_y[rec[0]])]
 
     # Walk markers and accumulate continuation lines. With reading
     # order correct, hanging-indent markers ("5." alone on a line)
@@ -558,11 +802,22 @@ def parse_bibliography(pdf_path):
     # entry — that lets `bibliography_positions()` synthesise PDF-
     # user-space coordinates that pdf_links can match destinations
     # against.
+    #
+    # Each part carries whether a blank line precedes it (a vertical gap
+    # well beyond the list's line pitch, on the same page), so that a
+    # DOI at the end of one block is never joined onto the next. In a
+    # line-numbered manuscript an entry stops taking lines after
+    # `_ENTRY_MAX_LINES`; any entry is cut at `_ENTRY_MAX_CHARS`.
+    pitch = _line_pitch(bib)
     entries = []
     current = None
     n_counter = 0
+    prev = None
     for rec in bib:
         pi, text, _, y1, _, _ = rec
+        blank = (pitch is not None and prev is not None and prev[0] == pi
+                 and y1 - prev[3] > _BLANK_LINE_PITCHES * pitch)
+        prev = rec
         if _is_marker(rec):
             if current is not None:
                 entries.append(current)
@@ -574,31 +829,41 @@ def parse_bibliography(pdf_path):
                 m = _ENTRY_RE.match(text)
                 n = int(m.group(1) or m.group(2))
                 tail = m.group(3).strip()
-            current = (n, [tail] if tail else [], pi, y1)
+            current = {"n": n, "lines": [(tail, False)] if tail else [],
+                       "page": pi, "y": y1, "capped": False}
         elif current is not None:
             stripped = text.strip()
-            if stripped:
-                current[1].append(stripped)
+            if not stripped:
+                continue
+            if manuscript and len(current["lines"]) >= _ENTRY_MAX_LINES:
+                current["capped"] = True
+            else:
+                current["lines"].append((stripped, blank))
     if current is not None:
         entries.append(current)
 
     out = []
     seen = set()
-    for n, parts, pi, y_top in entries:
+    for entry in entries:
+        n = entry["n"]
         if n in seen:
             continue
         seen.add(n)
-        joined = " ".join(parts).strip()
+        joined = _join_entry_lines(entry["lines"]).strip()
+        capped = entry["capped"] or len(joined) > _ENTRY_MAX_CHARS
+        joined = _cap_entry(joined)
         if not joined:
             continue
-        joined = _stitch_wrapped(joined)
         m = _DOI_RE.search(joined)
+        if m and capped and not joined[m.end():].strip(" .,;)]>"):
+            # The cap fell at or inside the DOI: it may be cut short.
+            m = None
         rec_out = {
             "n": n,
             "text": joined,
             "doi": _normalize_doi(m.group(0)) if m else None,
-            "page": pi,
-            "y_top_poppler": y_top,
+            "page": entry["page"],
+            "y_top_poppler": entry["y"],
         }
         if style == "author-year":
             sm = _AUTHOR_YEAR_SURNAME_RE.match(joined)
